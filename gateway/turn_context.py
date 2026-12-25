@@ -107,3 +107,8 @@ class TurnContext:
     _native_slack_task_cards: bool = False
     native_tool_start_callback: Optional[Callable] = None
     native_tool_complete_callback: Optional[Callable] = None
+    # Feishu final-only card (``FEISHU_FINAL_ONLY_CARD``, default off): this turn sends nothing to the
+    # chat until the final reply. The recorder tallies SAFE tool-category counts for the adapter's
+    # folded 执行详情 panel; per-turn state only, never shared between turns or chats.
+    final_only_card: bool = False
+    final_card_recorder: Any = None

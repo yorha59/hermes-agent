@@ -264,7 +264,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # no drafts, edits, native stream or commentary bubbles; the rewrite goes out as one plain
         # final while the typing indicator runs (the agent also withholds every delta).
         held = stream_held()
-        want_stream_deltas = not held and not ctx.scheduled_heartbeat and scfg.enabled_for(plat_streaming)
+        want_stream_deltas = (not held and not ctx.scheduled_heartbeat and scfg.enabled_for(plat_streaming)
+                              # Feishu final-only card: no streamed preview either — the chat stays
+                              # silent until the single final send. getattr: legacy ctx / doubles.
+                              and not getattr(ctx, "final_only_card", False))
         # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.

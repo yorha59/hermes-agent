@@ -38,6 +38,14 @@ from gateway.session import (
 from gateway.session_context import scoped_turn_actor
 from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
+from gateway.run_turn_final_card import (
+    attach_event_activity,
+    final_only_card_active,
+    final_only_card_recorder_allowed,
+    quiet_display_for_final_only,
+    stamp_final_card_activity,
+    TurnFinalCardRecorder,
+)
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -282,6 +290,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
                     event._notification_reply_muted = agent_result["_notification_reply_muted"]
+                # Feishu final-only card: hand the safe activity snapshot to the adapter's final send.
+                attach_event_activity(event, agent_result)
 
             await self._hmwa_stop_typing_for_turn(event, source)
 
@@ -295,7 +305,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 reply_expected=event.reply_expected,
             )
-            response = self._usage_window_chat_wording(agent_result, self._hmwa_prepend_reasoning(agent_result, response, source, _intentional_silence))
+            # Feishu final-only card: the card body AND its notification preview are built from
+            # this text, so the reasoning block is never prepended (show_reasoning stays honored on
+            # every other surface); usage-window wording still applies.
+            if final_only_card_active(source):
+                response = self._usage_window_chat_wording(agent_result, response)
+            else:
+                response = self._usage_window_chat_wording(
+                    agent_result, self._hmwa_prepend_reasoning(agent_result, response, source, _intentional_silence))
             _footer_line = self._hmwa_runtime_footer_line(agent_result, source, _turn_seconds)
             # Streaming already delivered the body: the footer goes out as a trailing send instead.
             if _footer_line and response and not agent_result.get("already_sent") and not _intentional_silence:
@@ -978,11 +995,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     def _run_agent_build_turn_context(
         self, disp: GatewayRunner._RunAgentDisplay, AIAgent: Any, *, message: str, source: SessionSource,
-        session_key: Optional[str], run_generation: Optional[int], **turn_params,
+        session_key: Optional[str], run_generation: Optional[int],
+        _final_card_progress_allowed: Optional[bool] = None, **turn_params,
     ) -> tuple[TurnContext, TurnRunner, Any]:
         """Build the ``TurnContext`` and its ``TurnRunner``; ``turn_params`` (history, context_prompt,
         session_id, persist_user_*, …) are stored verbatim. Returns ``(turn_ctx, turn_runner,
-        cleanup_adapter)``."""
+        cleanup_adapter)``.
+
+        ``_final_card_progress_allowed`` is the Feishu final-only card's resolved-before-quiet
+        tool-progress permission (None = not a final-only turn: no recorder)."""
         from gateway.run_turn_runner import TurnRunner
         # Discord voice "verbal ack" on the FIRST tool call (discord.voice_fx.enabled): resolve the
         # guild whose voice connection is bound to this text channel (mirrors DiscordAdapter.play_tts).
@@ -1001,17 +1022,30 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _cleanup_adapter = None
 
         # The one-slot progress/holder containers shared with the callbacks are TurnContext defaults.
+        # Feishu final-only card (opt-in): the recorder tallies SAFE tool categories for the adapter's
+        # folded panel, but ONLY when this turn's original settings permitted tool progress at all
+        # (``_final_card_progress_allowed`` is resolved before the quieting — see _run_agent_inner).
+        # Scheduled heartbeat and muted diagnostic turns get no recorder either: still quiet, no panel.
+        _final_only_card = final_only_card_active(source)
         turn_ctx = TurnContext(
             source=source, message=message, AIAgent=AIAgent, session_key=session_key,
             run_generation=run_generation, _cleanup_progress=_cleanup_progress, _cleanup_adapter=_cleanup_adapter,
             _run_still_current=self._run_still_current_fn(session_key, run_generation),
             progress_queue=queue.Queue() if disp.needs_progress_queue else None,
             _voice_ack_guild=_voice_ack_guild, _voice_ack_loop=asyncio.get_running_loop(),
+            final_only_card=_final_only_card,
             **{name: getattr(disp, name) for name in self._DISPLAY_TO_TURN_CTX}, **turn_params,
         )
         turn_runner = TurnRunner(self, turn_ctx)
         turn_ctx.mute_notification_reply = diagnostic_turn_muted(
             turn_ctx.persist_user_display_metadata, source.platform, turn_ctx.user_config)
+        # The recorder exists only when progress was permitted for this turn (resolved BEFORE
+        # the final-only quieting) and the turn is neither a scheduled heartbeat nor a muted
+        # diagnostic wake: those stay quiet and final-only, but record nothing — the card
+        # carries no 执行详情 panel because progress was never allowed to show.
+        if (_final_card_progress_allowed and not turn_ctx.scheduled_heartbeat
+                and not turn_ctx.mute_notification_reply):
+            turn_ctx.final_card_recorder = TurnFinalCardRecorder()
         # Agent tool-lifecycle callbacks live on the runner (bound methods, same signatures).
         turn_ctx.progress_callback = turn_runner.progress_callback
         turn_ctx.voice_ack_callback = turn_runner.voice_ack_callback
@@ -2130,6 +2164,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await asyncio.to_thread(self._run_agent_display_settings, source)  # auth lock + config I/O; scope rides the copied context
+        # Feishu final-only card (opt-in): capture the turn's RESOLVED tool-progress permission
+        # BEFORE the quieting zeroes it — tool_progress off/log, webhook and bot-peer turns stay
+        # quiet and final-only but must not record activity (no panel: progress was never allowed).
+        _final_card_progress_allowed = final_only_card_recorder_allowed(disp, source)
+        # Feishu final-only card (opt-in): quiet this turn's chat surfaces — no tool bubbles,
+        # interim commentary, thinking, live status. Off-only, so disabled/visibility/safety
+        # gates resolved above all stay in force; approvals and clarify use separate lanes.
+        disp = quiet_display_for_final_only(disp, source)
         if scheduled_heartbeat:
             # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
             # liveness notices would create a user-visible ping before its final result is known.
@@ -2141,7 +2183,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
         turn_ctx, turn_runner, _cleanup_adapter = self._run_agent_build_turn_context(
             disp, AIAgent, message=message, source=source, session_key=session_key,
-            run_generation=run_generation, context_prompt=context_prompt, history=history,
+            run_generation=run_generation, _final_card_progress_allowed=_final_card_progress_allowed,
+            context_prompt=context_prompt, history=history,
             session_id=session_id, _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             channel_prompt=channel_prompt, moa_config=moa_config,
@@ -2174,7 +2217,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source)
+                     or getattr(turn_ctx, "final_only_card", False))
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
@@ -2205,4 +2249,5 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
+        stamp_final_card_activity(response, turn_ctx)
         return response

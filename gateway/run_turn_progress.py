@@ -200,6 +200,12 @@ class GatewayTurnProgressMixin:
     def progress_callback(self, event_type: str, tool_name: str | None = None, preview: str | None = None, args: dict | None = None, **kwargs):
         """Callback invoked by agent on tool lifecycle events."""
         ctx = self._ctx
+        # Feishu final-only card: tally SAFE tool categories for the final's folded panel. Runs
+        # before every display gate — the recorder is what makes "no interim sends" still yield
+        # an activity summary — and reads the tool NAME only, never preview/args.
+        recorder = getattr(ctx, "final_card_recorder", None)  # getattr: legacy ctx / test doubles lack the attr
+        if recorder is not None and event_type == "tool.started" and tool_name:
+            recorder.note_tool_started(tool_name)
         if local_viewer_turn(self):
             try:
                 from gateway import local_viewer_events
