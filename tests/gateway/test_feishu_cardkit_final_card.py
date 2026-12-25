@@ -332,6 +332,114 @@ async def test_muted_diagnostic_turn_is_quiet_without_recorder(monkeypatch, tmp_
     assert result.get("_notification_reply_muted") is True
 
 
+# ── session-hygiene turn-hold notice vs. the final-only quiet turn ───────────────────────
+
+
+class _CancelledFence:
+    """Duck-typed commit fence: already cancelled, not watermark-fenced, so the handler takes
+    the flat retry-after + notify + re-raise path (no deferred adoption)."""
+
+    is_cancelled = True
+    commit_watermark_fenced = False
+    commit_in_flight = False
+
+    def try_cancel_before_commit(self):
+        return False  # already cancelled → cancel_or_adopt falls through to the (done) future
+
+
+class _RecordingNoticeAdapter:
+    """Telegram stand-in: records emit_warning instead of driving a real transport."""
+
+    def __init__(self):
+        self.platform = Platform.TELEGRAM
+        self.warnings: list[tuple[str, str]] = []
+
+    async def emit_warning(self, chat_id, content, *, metadata=None, logical_platform=None, **_kw):
+        self.warnings.append((chat_id, content))
+        return SimpleNamespace(success=lambda: True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag,platform,expect_notice", [
+    pytest.param("1", Platform.FEISHU, False, id="feishu-flag-on-suppresses"),
+    pytest.param(None, Platform.FEISHU, True, id="feishu-flag-off-default-notifies"),
+    pytest.param("1", Platform.TELEGRAM, True, id="telegram-flag-on-still-notifies"),
+])
+async def test_turnhold_deferred_notice_quiet_only_for_final_only_feishu(
+        monkeypatch, tmp_path, flag, platform, expect_notice):
+    """Regression (real 16:50:13 log): pre-agent session hygiene runs BEFORE the final-only
+    quieting, so its turn-hold deferred notice could land mid-turn ahead of the final card. A
+    flagged Feishu turn must stay silent until its one final send; flag off and non-Feishu
+    platforms keep the notice. The bare re-raise and the flat retry-after cooldown are unchanged
+    in every case (turn-hold expiry is an availability boundary, never a failure-streak one)."""
+    from datetime import datetime
+
+    from gateway.session import SessionEntry
+
+    if flag is None:
+        monkeypatch.delenv("FEISHU_FINAL_ONLY_CARD", raising=False)
+    else:
+        monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", flag)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+
+    feishu_adapter, api = _feishu_adapter()
+    telegram_adapter = _RecordingNoticeAdapter()
+    runner = _make_runner(feishu_adapter)
+    runner.adapters = {Platform.FEISHU: feishu_adapter, Platform.TELEGRAM: telegram_adapter}
+
+    cooldowns: list[tuple[str, float, object]] = []
+    _real_record = gateway.run._record_hygiene_cooldown
+
+    def _recording_record(gw, session_id, cooldown_seconds, error=None):
+        cooldowns.append((session_id, cooldown_seconds, error))
+        return _real_record(gw, session_id, cooldown_seconds, error)
+
+    monkeypatch.setattr(gateway.run, "_record_hygiene_cooldown", _recording_record)
+
+    source = SessionSource(
+        platform=platform, chat_id="oc_hyg", chat_type="p2p", thread_id=None, user_id="ou_user",
+    )
+    session_entry = SessionEntry(
+        session_key="agent:main:feishu:dm:oc_hyg:hyg-1", session_id="hyg-1",
+        created_at=datetime.now(), updated_at=datetime.now(),
+        platform=platform, chat_type="p2p",
+    )
+    attempt = SimpleNamespace(
+        commit_fence=_CancelledFence(),
+        future=asyncio.get_running_loop().create_future(),
+        agent=SimpleNamespace(),  # the activity stamp is best-effort
+        meta={},
+        wait_started=time.monotonic() - 10.0,
+    )
+    attempt.future.set_result((None, None))  # (compressed, meta) — a worker that committed nothing
+
+    _exc = gateway.run.HygieneTurnHoldExceeded("turn-hold budget 10.0s elapsed after 10.1s")
+    _re_raised = None
+    try:
+        raise _exc  # the handler's bare raise needs its production except-context
+    except gateway.run.HygieneTurnHoldExceeded:
+        try:
+            await runner._hmwa_hygiene_on_turn_hold(
+                attempt, SimpleNamespace(), session_entry, session_entry.session_key, source)
+        except gateway.run.HygieneTurnHoldExceeded as _re:
+            _re_raised = _re
+
+    assert _re_raised is _exc, "the bare re-raise must propagate the original exception"
+    assert cooldowns, "the flat turn-hold retry-after cooldown is still recorded"
+    assert cooldowns[0][:2] == ("hyg-1", gateway.run._HYGIENE_TURNHOLD_RETRY_SECONDS)
+    assert "turn-hold" in str(cooldowns[0][2])
+    if expect_notice:
+        if platform is Platform.FEISHU:
+            assert len(api.calls) == 1, "flag off: the deferred notice still reaches the chat"
+        else:
+            assert len(telegram_adapter.warnings) == 1, "non-Feishu keeps the notice"
+            assert telegram_adapter.warnings[0][0] == "oc_hyg"
+            assert telegram_adapter.warnings[0][1], "a real notice text, not empty"
+    else:
+        assert api.calls == [], "final-only Feishu turn: nothing before the final card"
+        assert telegram_adapter.warnings == []
+
+
 # ── gateway-side helpers (unit) ───────────────────────────────────────────────────────────
 
 
