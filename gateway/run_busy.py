@@ -21,6 +21,7 @@ from agent.session_activity import format_iteration_progress
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run_turn_final_card import final_only_card_active
 from gateway.session import SessionSource
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -1024,6 +1025,12 @@ class GatewayBusySessionMixin:
             and running_agent and running_agent is not _AGENT_PENDING_SENTINEL
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)
+
+        # A final-only Feishu turn stays silent until its one final card, so it sends no busy
+        # receipt — and stamps no busy_ack_ts either, or the 30s debounce would swallow the first
+        # ack after the flag turns off. Input delivery above (steer/queue/interrupt) is untouched.
+        if final_only_card_active(event.source):
+            return
 
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never
         # stamps the "last ack" timestamp.

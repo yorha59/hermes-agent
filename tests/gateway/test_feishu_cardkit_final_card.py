@@ -28,6 +28,7 @@ import sys
 import time
 from types import ModuleType, SimpleNamespace
 from typing import Optional
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -438,6 +439,76 @@ async def test_turnhold_deferred_notice_quiet_only_for_final_only_feishu(
     else:
         assert api.calls == [], "final-only Feishu turn: nothing before the final card"
         assert telegram_adapter.warnings == []
+
+
+# ── busy steer receipt vs. the final-only quiet turn ───────────────────────────────────
+
+
+def _busy_runner(monkeypatch, tmp_path, adapter):
+    """A real GatewayRunner shaped for the busy follow-up path (steer mode), with the config
+    seams the busy ack reads pinned to inert values."""
+    runner = object.__new__(gateway.run.GatewayRunner)
+    runner.adapters = {adapter.platform: adapter}
+    runner._running_agents = {}
+    runner._pending_messages = {}
+    runner._draining = False
+    runner._busy_input_mode = "steer"
+    runner._busy_text_mode = "steer"
+    runner.config = SimpleNamespace(
+        thread_sessions_per_user=False, group_sessions_per_user=False, multiplex_profiles=False)
+    runner.session_store = None
+    runner.hooks = SimpleNamespace(emit=AsyncMock())
+    monkeypatch.setattr(runner, "_is_user_authorized", lambda _source: True)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", dict)
+    return runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag,expect_ack", [
+    pytest.param("1", False, id="feishu-flag-on-steers-silently"),
+    pytest.param(None, True, id="feishu-flag-off-still-acks"),
+])
+async def test_busy_steer_receipt_suppressed_only_for_final_only_feishu(
+        monkeypatch, tmp_path, flag, expect_ack):
+    """Regression (real handler): a busy steer on a final-only Feishu turn delivers the input
+    into the running turn yet sends NO "Steered into current run" receipt — and stamps no
+    busy_ack_ts, which would debounce (swallow) the first real ack after the flag turns off.
+    Flag off keeps the receipt; the steer itself is delivered in both cases."""
+    monkeypatch.delenv("HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED", raising=False)
+    monkeypatch.delenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", raising=False)
+    if flag is None:
+        monkeypatch.delenv("FEISHU_FINAL_ONLY_CARD", raising=False)
+    else:
+        monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", flag)
+
+    adapter = MagicMock()
+    adapter.platform = Platform.FEISHU
+    adapter._send_with_retry = AsyncMock()
+    runner = _busy_runner(monkeypatch, tmp_path, adapter)
+
+    event = _event()  # Feishu p2p text "hi"
+    sk = "agent:main:feishu:dm:oc_busy:busy-1"
+    agent = MagicMock()
+    agent.steer = MagicMock(return_value=True)
+    agent.get_activity_summary.return_value = {}
+    runner._running_agents[sk] = agent
+
+    assert await runner._handle_active_session_busy_message(event, sk) is True
+
+    # The steer itself is delivered in every case — the guard only owns the receipt.
+    agent.steer.assert_called_once()
+    assert agent.steer.call_args.args[0].endswith("hi")
+    agent.interrupt.assert_not_called()
+
+    if expect_ack:
+        adapter._send_with_retry.assert_awaited_once()
+        assert "Steered" in adapter._send_with_retry.call_args.kwargs["content"]
+        assert runner._session_state(sk).turn.busy_ack_ts, "flag off still stamps the debounce ts"
+    else:
+        adapter._send_with_retry.assert_not_awaited()
+        assert not runner._session_state(sk).turn.busy_ack_ts, \
+            "final-only turn must not stamp busy_ack_ts (it would debounce a later real ack)"
 
 
 # ── gateway-side helpers (unit) ───────────────────────────────────────────────────────────
