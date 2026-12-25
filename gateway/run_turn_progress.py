@@ -206,6 +206,12 @@ class GatewayTurnProgressMixin:
         recorder = getattr(ctx, "final_card_recorder", None)  # getattr: legacy ctx / test doubles lack the attr
         if recorder is not None and event_type == "tool.started" and tool_name:
             recorder.note_tool_started(tool_name)
+        # The live card's existence signal: a tallied tool or the assistant's first token
+        # (the _thinking hop below). Reads nothing beyond the event type/name; the card
+        # content itself comes only from the recorder snapshot.
+        live = getattr(ctx, "final_card_live", None)
+        if live is not None and (event_type == "tool.started" or event_type == "_thinking"):
+            live.note_progress()
         if local_viewer_turn(self):
             try:
                 from gateway import local_viewer_events

@@ -1,22 +1,23 @@
-"""FEISHU_FINAL_ONLY_CARD: one static JSON 2.0 interactive card per Feishu text turn.
+"""FEISHU_FINAL_ONLY_CARD: ONE live JSON 2.0 interactive card per Feishu text turn.
 
-Final-only display contract (opt-in env flag, default off):
+Live-card contract (opt-in env flag, default off):
 
-* While the agent works, the Feishu chat gets NOTHING — no tool-progress bubbles, interim
-  commentary, thinking, live status, long-running "still working" heartbeats or stream
-  previews. One final send when the canonical answer is ready.
-* That send is a static Feishu card (schema 2.0): the final markdown is the only visible
-  body, then an optional default-collapsed ``执行详情`` panel holding bounded
-  category-level Chinese action summaries and the elapsed time (elapsed lives inside the
-  panel only). Raw tool names, arguments, outputs, commands, reasoning and interim prose
-  never appear anywhere. The notification preview (``config.summary.content``) is a
-  bounded single line of the FINAL ANSWER only — never panel details.
-* A turn whose original settings never permitted tool progress (tool_progress off/log,
-  webhook, bot peer) — or a scheduled heartbeat / muted diagnostic wake — stays just as
-  quiet but records NO activity, so its card carries no details panel.
-* A rejected or oversized card falls back to the original plain final exactly once (no
-  double send); an ambiguous send outcome fails the delivery for the ledger instead of
-  re-sending. Flag off, other platforms, approvals, clarify, media, reply/thread and
+* While the agent works, the Feishu chat shows exactly ONE card message — created early
+  (debounced ~1s: fast turns never mint one), updated IN PLACE while the turn runs
+  (throttled: at most one update per 2s, never when the rendered content is unchanged),
+  and rewritten as the final answer when the turn ends. Every OTHER interim surface stays
+  off — no tool-progress bubbles, interim commentary, thinking, live status, long-running
+  heartbeats or stream previews.
+* The intermediate layout is SAFE by construction: a status line (``正在处理 · Ns``) plus
+  the recorder's category counts. Raw tool names, arguments, outputs, commands, reasoning
+  and interim prose never appear anywhere — not even in the update payloads.
+* The final rewrite keeps the v2 shape: final markdown as the only visible body, then an
+  optional default-collapsed ``执行详情`` panel; the notification preview is the bounded
+  final answer only. A failed live create, or a rejected final update, falls back to the
+  v2 single fresh final send exactly once; an ambiguous outcome fails the delivery for the
+  ledger. Turns without the recorder (tool_progress off/log, webhook, bot peer, heartbeat,
+  muted) keep the v2 behavior — no live card at all.
+* Flag off, other platforms, approvals, clarify, media, reply/thread anchoring and
   cancellations keep their existing behaviour.
 """
 
@@ -46,11 +47,14 @@ ACTIVITY = {"categories": {"terminal": 2, "web": 1, "files": 1}, "elapsed_second
 
 
 class _FakeMessageAPI:
-    """Transport double: records create/reply with their built SDK requests."""
+    """Transport double: records create/reply/update with their built SDK requests."""
 
-    def __init__(self, *, create_outcome: str = "ok"):
+    def __init__(self, *, create_outcome: str = "ok", update_outcome: str = "ok",
+                 reject_interactive: int = 0):
         self.calls: list[dict] = []
         self.create_outcome = create_outcome
+        self.update_outcome = update_outcome
+        self.reject_interactive = reject_interactive  # first N interactive creates/replies
 
     @staticmethod
     def _ok() -> SimpleNamespace:
@@ -59,26 +63,50 @@ class _FakeMessageAPI:
             data=SimpleNamespace(message_id="om_new_1"),
         )
 
-    def create(self, request) -> SimpleNamespace:
-        self.calls.append({"api": "create", "request": request})
+    @staticmethod
+    def _reject() -> SimpleNamespace:
+        return SimpleNamespace(success=lambda: False, code=230001, msg="invalid card content")
+
+    def _create_outcome_for(self, request, api: str) -> Optional[SimpleNamespace]:
+        """Shared send rules: a raised create/reply, or a rejected interactive send (every
+        one when ``create_outcome="reject"``, else the first ``reject_interactive`` — the
+        live-card create fails while the final's fresh card send stays healthy)."""
         if self.create_outcome == "raise":
             raise TimeoutError("network timeout")
-        # Reject only the interactive (card) send so the plain-text fallback lane stays healthy.
-        if self.create_outcome == "reject" and getattr(request.request_body, "msg_type", "") == "interactive":
-            return SimpleNamespace(success=lambda: False, code=230001, msg="invalid card content")
-        return self._ok()
+        if (getattr(request.request_body, "msg_type", "") == "interactive"
+                and (self.create_outcome == "reject" or self.reject_interactive > 0)):
+            if self.reject_interactive > 0:
+                self.reject_interactive -= 1
+            return self._reject()
+        return None
+
+    def create(self, request) -> SimpleNamespace:
+        self.calls.append({"api": "create", "request": request})
+        rejected = self._create_outcome_for(request, "create")
+        return rejected if rejected is not None else self._ok()
 
     def reply(self, request) -> SimpleNamespace:
         self.calls.append({"api": "reply", "request": request})
+        rejected = self._create_outcome_for(request, "reply")
+        return rejected if rejected is not None else self._ok()
+
+    def update(self, request) -> SimpleNamespace:
+        self.calls.append({"api": "update", "request": request})
+        if self.update_outcome == "raise":
+            raise TimeoutError("network timeout")
+        if self.update_outcome == "reject":
+            return self._reject()
         return self._ok()
 
 
-def _feishu_adapter(*, create_outcome: str = "ok"):
+def _feishu_adapter(*, create_outcome: str = "ok", update_outcome: str = "ok",
+                   reject_interactive: int = 0):
     """A real FeishuAdapter with its lark client swapped for the recording transport."""
     from plugins.platforms.feishu.adapter import FeishuAdapter
 
     adapter = FeishuAdapter(PlatformConfig(enabled=True, token="***"))
-    api = _FakeMessageAPI(create_outcome=create_outcome)
+    api = _FakeMessageAPI(create_outcome=create_outcome, update_outcome=update_outcome,
+                          reject_interactive=reject_interactive)
     adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=api)))
     return adapter, api
 
@@ -947,3 +975,397 @@ def test_format_elapsed_seconds():
     assert format_elapsed_seconds(42) == "用时 42 秒"
     assert format_elapsed_seconds(63) == "用时 1 分 3 秒"
     assert format_elapsed_seconds(3725) == "用时 1 小时 2 分"
+
+
+# ── live card (v3): ONE card message, created early, updated in place ─────────────────────
+
+
+class _SlowToolAgent:
+    """A turn long enough to mint the live card: spaced tool events (raw previews the
+    intermediate card must never show), one final answer."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.stream_delta_callback = kwargs.get("stream_delta_callback")
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+        cb = self.tool_progress_callback
+        if cb:
+            cb("tool.started", "terminal", "rm -rf /", {})
+            time.sleep(0.25)
+            cb("tool.started", "web_search", "secret internal query", {})
+            time.sleep(0.25)
+            cb("tool.started", "read_file", "/etc/passwd", {})
+            time.sleep(0.05)
+        return {"final_response": FINAL_TEXT, "messages": [], "api_calls": 3, "completed": True}
+
+
+class _BurstAgent:
+    """Five tool events inside one second (each changing the category counts): the
+    throttle must collapse them into AT MOST one in-place update."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.stream_delta_callback = kwargs.get("stream_delta_callback")
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+        cb = self.tool_progress_callback
+        if cb:
+            cb("tool.started", "terminal", "first event", {})
+            time.sleep(0.12)
+            for name in ("web_search", "read_file", "feishu_doc_read", "terminal", "edit_file"):
+                cb("tool.started", name, "burst event", {})
+                time.sleep(0.01)
+            time.sleep(0.2)
+        return {"final_response": FINAL_TEXT, "messages": [], "api_calls": 6, "completed": True}
+
+
+class _ThinkingOnlyAgent:
+    """No tools, one assistant token (_thinking) then a slow final: the first-token
+    signal alone must mint the live card (status line only, no categories)."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.stream_delta_callback = kwargs.get("stream_delta_callback")
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+        cb = self.tool_progress_callback
+        if cb:
+            cb("_thinking", "internal reasoning text", None, {})
+            time.sleep(0.3)
+        return {"final_response": FINAL_TEXT, "messages": [], "api_calls": 0, "completed": True}
+
+
+def _tighten_live_card_cadence(monkeypatch, *, create_delay: float = 0.05, interval: float = 0.15):
+    """Shrink the live-card cadence (read at open time) so slow-timing tests stay fast."""
+    from gateway import run_turn_final_card
+    monkeypatch.setattr(run_turn_final_card, "_LIVE_CARD_CREATE_DELAY_S", create_delay)
+    monkeypatch.setattr(run_turn_final_card, "_LIVE_CARD_UPDATE_INTERVAL_S", interval)
+
+
+def _counts(api) -> dict[str, int]:
+    return {kind: sum(1 for c in api.calls if c["api"] == kind) for kind in ("create", "reply", "update")}
+
+
+async def _deliver_final(adapter, result, *, final_text: str = FINAL_TEXT):
+    """Mirror the real completion lane: move the result's stamps onto a real event and send
+    the final through the one ledgered choke point."""
+    from gateway.run_turn_final_card import attach_event_activity
+
+    event = _event()
+    attach_event_activity(event, result)
+    send_result, _used = await adapter.send_final_ledgered(
+        event, "agent:main:feishu:dm:oc_1", final_text, {})
+    return event, send_result
+
+
+@pytest.mark.asyncio
+async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_path):
+    """Core v3 contract: a tool-using turn produces exactly ONE card message — created
+    early, updated in place at least once while the agent works, then rewritten ONCE as
+    the final (markdown + collapsed 执行详情). No other transport sends, ever."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _SlowToolAgent)
+    _tighten_live_card_cadence(monkeypatch)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+
+    live_id = result.get("_turn_final_card_live_id")
+    assert live_id == "om_new_1", "the turn's live card id must ride the result for the final rewrite"
+    sent = _counts(api)
+    assert sent["create"] + sent["reply"] == 1, "exactly ONE card message is ever created"
+    assert sent["update"] >= 1, "a long working turn must refresh the card in place at least once"
+    # The create is reply-anchored to the triggering message, like every final-only send.
+    first = api.calls[0]
+    assert first["api"] == "reply" and first["request"].message_id == "om_trigger_1"
+    assert first["request"].request_body.msg_type == "interactive"
+
+    calls_before_final = len(api.calls)
+    event, send_result = await _deliver_final(adapter, result)
+
+    assert send_result.success is True
+    assert len(api.calls) == calls_before_final + 1, "the final is ONE in-place update, nothing else"
+    final_call = api.calls[-1]
+    assert final_call["api"] == "update", "the final rewrites the live card, it never mints a message"
+    assert final_call["request"].message_id == live_id
+    for call in api.calls:
+        if call["api"] == "update":
+            assert call["request"].message_id == live_id, "every update targets the same message"
+
+    final_card = json.loads(final_call["request"].request_body.content)
+    assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
+    panel = final_card["body"]["elements"][1]
+    assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+    assert "执行命令" in panel["elements"][0]["content"]
+
+    # Never twice: a repeated final send on the same event is a no-op, not a second card.
+    again, _ = await adapter.send_final_ledgered(event, "agent:main:feishu:dm:oc_1", FINAL_TEXT, {})
+    assert again.success is True
+    assert len(api.calls) == calls_before_final + 1
+
+
+@pytest.mark.asyncio
+async def test_live_card_intermediate_layout_is_safe_status_line_only(monkeypatch, tmp_path):
+    """Privacy of the live surface: every intermediate payload (create AND updates) shows
+    only the status line, elapsed and category labels — no tool names, previews, args,
+    commands, interim prose; no panel, no background_style (the panel is final-only)."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _SlowToolAgent)
+    _tighten_live_card_cadence(monkeypatch)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+    calls_before_final = len(api.calls)
+    await _deliver_final(adapter, result)
+
+    # Every payload the live card ever carried before the final rewrite: the create + the
+    # throttled intermediate updates.
+    for card in (json.loads(c["request"].request_body.content) for c in api.calls[:calls_before_final]):
+        assert card["schema"] == "2.0"
+        content = card["body"]["elements"][0]["content"]
+        assert "正在处理" in content, "the live card always says it is working"
+        assert "background_style" not in json.dumps(card)
+        payload = json.dumps(card, ensure_ascii=False)
+        for banned in ("rm -rf", "secret internal query", "/etc/passwd", "web_search",
+                       "read_file", "terminal", "让我先查一下", "reasoning", "collapsible_panel",
+                       "执行详情"):
+            assert banned not in payload, f"raw data or final-only chrome leaked into the live card: {banned}"
+        for line in content.split("\n")[1:]:
+            assert line.startswith("- ") and "×" in line, f"only category count lines, got: {line!r}"
+
+
+@pytest.mark.asyncio
+async def test_live_card_throttle_collapses_a_burst_into_at_most_one_update(monkeypatch, tmp_path):
+    """Five tool events inside one second → at most ONE in-place update (default 2s
+    throttle window), and still exactly ONE card message."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _BurstAgent)
+    _tighten_live_card_cadence(monkeypatch, create_delay=0.05, interval=2.0)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+
+    sent = _counts(api)
+    assert sent["create"] + sent["reply"] == 1, "exactly one card message"
+    assert sent["update"] <= 1, f"burst of 5 events in 1s must yield at most one update, got {sent['update']}"
+    assert result.get("_turn_final_card_live_id") == "om_new_1"
+
+
+@pytest.mark.asyncio
+async def test_fast_turn_never_mints_an_intermediate_card(monkeypatch, tmp_path):
+    """A turn faster than the create debounce (default 1s, unpatched here): no card is
+    ever created — the single final send is a FRESH card (the v2 shape)."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _NoiseAgent)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+
+    assert result.get("_turn_final_card_live_id") is None
+    assert api.calls == [], "no intermediate message for a fast turn"
+
+    _, send_result = await _deliver_final(adapter, result)
+    assert send_result.success is True
+    assert len(api.calls) == 1, "one fresh final card send, nothing else"
+    assert api.calls[0]["request"].request_body.msg_type == "interactive"
+
+
+@pytest.mark.asyncio
+async def test_first_assistant_token_mints_the_live_card(monkeypatch, tmp_path):
+    """A tool-free turn still gets its live card at the first assistant token (_thinking):
+    a bare status line — no categories, no raw reasoning text — then the final rewrite."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _ThinkingOnlyAgent)
+    _tighten_live_card_cadence(monkeypatch, create_delay=0.05)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+
+    sent = _counts(api)
+    assert sent["create"] + sent["reply"] == 1, "the card exists after the first assistant token"
+    card = json.loads(api.calls[0]["request"].request_body.content)
+    content = card["body"]["elements"][0]["content"]
+    assert content.startswith("正在处理 · ")
+    assert "\n" not in content, "no categories on a tool-free turn"
+    assert "internal reasoning" not in content
+
+    _, send_result = await _deliver_final(adapter, result)
+    assert send_result.success is True
+    assert _counts(api)["update"] == 1
+    final_card = json.loads(api.calls[-1]["request"].request_body.content)
+    assert final_card["body"]["elements"][0]["content"] == FINAL_TEXT
+    assert len(final_card["body"]["elements"]) == 1, "no activity: no panel on the final either"
+
+
+@pytest.mark.asyncio
+async def test_failed_live_card_create_falls_back_to_one_fresh_final(monkeypatch, tmp_path):
+    """A rejected live create (the first interactive send): no intermediate updates, no
+    live id on the result — the final is sent as ONE fresh card (the v2 shape)."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _SlowToolAgent)
+    _tighten_live_card_cadence(monkeypatch)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter(reject_interactive=1)
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+
+    assert result.get("_turn_final_card_live_id") is None, "a failed create must not stamp a live id"
+    sent = _counts(api)
+    assert sent["update"] == 0, "no in-place updates without a live card"
+    assert sent["create"] + sent["reply"] == 1, "exactly the rejected create attempt"
+
+    _, send_result = await _deliver_final(adapter, result)
+
+    assert send_result.success is True
+    sent = _counts(api)
+    assert sent["create"] + sent["reply"] == 2, "one rejected create + ONE fresh final card"
+    assert sent["update"] == 0
+    final = api.calls[-1]["request"]
+    assert final.request_body.msg_type == "interactive"
+    assert json.loads(final.request_body.content)["body"]["elements"][0]["content"] == FINAL_TEXT
+
+
+@pytest.mark.asyncio
+async def test_rejected_final_update_sends_one_fresh_final(monkeypatch):
+    """A definitive rejection of the final's in-place update → the final card is sent as
+    ONE new message (exactly once), never a second update attempt or a plain copy."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    adapter, api = _feishu_adapter(update_outcome="reject")
+
+    event = _event(ACTIVITY)
+    event._hermes_final_card_live_id = "om_live_9"
+    result, _ = await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
+
+    assert result.success is True
+    assert [c["api"] for c in api.calls] == ["update", "create"], "one update attempt + one fresh send"
+    assert api.calls[0]["request"].message_id == "om_live_9"
+    assert api.calls[1]["request"].request_body.msg_type == "interactive"
+    assert json.loads(api.calls[1]["request"].request_body.content)["body"]["elements"][0]["content"] == FINAL_TEXT
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_final_update_never_double_sends(monkeypatch):
+    """A network/timeout outcome on the final update (the card may hold the final): the
+    delivery fails for the ledger — no fresh send, no plain copy, exactly one attempt."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    adapter, api = _feishu_adapter(update_outcome="raise")
+
+    event = _event(ACTIVITY)
+    event._hermes_final_card_live_id = "om_live_9"
+    result, _ = await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
+
+    assert result.success is False
+    assert [c["api"] for c in api.calls] == ["update"], "exactly one update attempt, nothing else"
+
+
+@pytest.mark.asyncio
+async def test_final_leaving_the_card_lane_closes_the_live_card(monkeypatch):
+    """An uncardable final (oversize text) with a live card present: the card is closed to
+    its terminal 已结束 state exactly once, then the plain final goes out normally."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    adapter, api = _feishu_adapter()
+
+    event = _event(ACTIVITY)
+    event._hermes_final_card_live_id = "om_live_9"
+    result, _ = await adapter.send_final_ledgered(event, "k", "长" * 6001, {})
+
+    assert result.success is True
+    assert [c["api"] for c in api.calls] == ["update", "create"]
+    closing = json.loads(api.calls[0]["request"].request_body.content)
+    content = closing["body"]["elements"][0]["content"]
+    assert "已结束" in content and "正在处理" not in content
+    assert api.calls[1]["request"].request_body.msg_type == "text"  # the plain fallback lane
+
+    # The card is closed exactly once: a repeated final send never rewrites it again.
+    await adapter.send_final_ledgered(event, "k", "长" * 6001, {})
+    assert _counts(api)["update"] == 1
+
+
+def test_build_progress_card_shape():
+    from plugins.platforms.feishu.final_only_card import build_progress_card
+
+    card = build_progress_card(ACTIVITY)
+    assert card["schema"] == "2.0"
+    assert card["config"]["summary"]["content"] == "正在处理"
+    content = card["body"]["elements"][0]["content"]
+    assert content.split("\n")[0] == "正在处理 · 1 分 3 秒"
+    assert "- 执行命令 × 2" in content
+    assert "- 检索浏览 × 1" in content
+    assert "- 读写文件 × 1" in content
+    assert "collapsible_panel" not in json.dumps(card)  # the panel is final-only
+    assert "background_style" not in json.dumps(card)
+
+    closed = build_progress_card(ACTIVITY, closing=True)
+    assert closed["config"]["summary"]["content"] == "已结束"
+    assert closed["body"]["elements"][0]["content"].startswith("已结束 · ")
+
+    # No activity: the bare status line (assistant token before any tool).
+    bare = build_progress_card(None)
+    assert bare["body"]["elements"][0]["content"] == "正在处理 · 0 秒"
+
+    # Unknown categories render under the safe generic label, never raw.
+    odd = build_progress_card({"categories": {"martian_tool": 3}, "elapsed_seconds": 5})
+    assert "其他操作 × 3" in odd["body"]["elements"][0]["content"]
+    assert "martian_tool" not in json.dumps(odd, ensure_ascii=False)
+
+
+def test_open_final_card_live_is_inert_without_live_card_seams(monkeypatch, tmp_path):
+    """Duck-typed seam: adapters without the live-card methods (every non-Feishu platform)
+    get no controller — the gateway never imports the plugin's card layout."""
+    import asyncio as _asyncio
+
+    from gateway.run_turn_final_card import close_final_card_live, open_final_card_live
+
+    class _BareAdapter:  # a non-Feishu adapter shape: no live-card seams
+        pass
+
+    assert open_final_card_live(_BareAdapter(), SimpleNamespace()) is None
+    assert open_final_card_live(None, SimpleNamespace()) is None
+
+    # Legacy ctx doubles (no final_card_live attr) close as a no-op; note_progress with no
+    # loop (the hop target is gone) is swallowed, never raised on the agent thread.
+    _asyncio.run(close_final_card_live(SimpleNamespace()))
+
+    adapter, _ = _feishu_adapter()
+    ctx = SimpleNamespace(
+        source=SessionSource(platform=Platform.FEISHU, chat_id="oc_1", chat_type="p2p"),
+        event_message_id="om_trigger_1", _status_thread_metadata=None,
+        final_card_recorder=None, _run_still_current=lambda: True, _loop_for_step=None,
+    )
+    controller = open_final_card_live(adapter, ctx)
+    assert controller is not None
+    controller.note_progress()
+    controller.stop()  # idempotent, safe before any task exists

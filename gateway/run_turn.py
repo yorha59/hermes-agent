@@ -40,8 +40,10 @@ from gateway.session_transcript import TranscriptReadError
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
 from gateway.run_turn_final_card import (
     attach_event_activity,
+    close_final_card_live,
     final_only_card_active,
     final_only_card_recorder_allowed,
+    open_final_card_live,
     quiet_display_for_final_only,
     stamp_final_card_activity,
     TurnFinalCardRecorder,
@@ -1734,6 +1736,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         logger.debug("Processing pending message: '%s...'", pending[:40])
 
+        # Feishu final-only live card: this turn's final is delivered (or, when interrupted,
+        # discarded) by the queued lane outside the card — the card must not keep claiming
+        # 正在处理. Best-effort, before every exit below (depth cap, interrupt, hand-off).
+        await close_final_card_live(turn_ctx)
+
         # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
         _active = getattr(adapter, "_active_sessions", None) if adapter else None
         if _active and session_key and session_key in _active:
@@ -1894,6 +1901,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         for task in (progress_task, log_task, interrupt_monitor, _notify_task):
             if task:
                 task.cancel()
+        # Feishu final-only live card: its update task dies with the turn — the final delivery
+        # (normal path, stamped live id) or the queued-lane close owns the card from here. Covers
+        # every exit, including exceptions that skip stamping (the card lane never leaks a task).
+        _live_card = getattr(turn_ctx, "final_card_live", None)
+        if _live_card is not None:
+            _live_card.stop()
 
         if stream_task:
             # No stream consumer was created: nothing to flush, cancel instead of waiting out 5s.
@@ -2199,6 +2212,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
+        # Feishu final-only card (v3): a recorder-permitted turn gets ONE card message —
+        # created early, updated in place while the agent works, ending as the final (the
+        # adapter's final send rewrites it). Set dynamically and read via getattr (same
+        # tolerance as final_card_recorder) so legacy ctx/doubles stay inert. No recorder →
+        # no live card: those turns keep the v2 single final send. Inert for every adapter
+        # without the live-card seams (non-Feishu).
+        if turn_ctx.final_card_recorder is not None:
+            turn_ctx.final_card_live = open_final_card_live(self._delivery_adapter_for(source), turn_ctx)
         # Two independent quiet reasons: a muted diagnostic wake (ours) and a scheduled heartbeat.
         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply):
             self._run_agent_start_streaming_tts(
