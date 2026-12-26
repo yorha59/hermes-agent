@@ -1445,3 +1445,138 @@ def test_open_final_card_live_is_inert_without_live_card_seams(monkeypatch, tmp_
     assert controller is not None
     controller.note_progress()
     controller.stop()  # idempotent, safe before any task exists
+
+
+# ── regression (v3.2): the gateway's plugin namespace is a SECOND module ───────────────────
+
+
+class _FakeSdkRequest:
+    """A built lark request object: plain field attributes (``builder()`` models the
+    chainable SDK builder ``_sdk_build`` drives: ``builder().<field>(value)...build()``)."""
+
+    def __init__(self, fields: dict):
+        self.__dict__.update(fields)
+
+    @classmethod
+    def builder(cls):
+        return _FakeSdkBuilder(cls)
+
+
+class _FakeSdkBuilder:
+    def __init__(self, request_cls):
+        self._request_cls = request_cls
+        self._fields: dict = {}
+
+    def __getattr__(self, name):
+        def setter(value):
+            self._fields[name] = value
+            return self
+        return setter
+
+    def build(self):
+        return self._request_cls(self._fields)
+
+
+class _RecordingPatchAPI:
+    """``im.v1.message`` double: records every PATCHed request object, answers success."""
+
+    def __init__(self):
+        self.patched: list = []
+
+    def patch(self, request) -> SimpleNamespace:
+        self.patched.append(request)
+        return SimpleNamespace(
+            success=lambda: True, code=0, msg="ok",
+            data=SimpleNamespace(message_id="om_new_1", parent_id=None),
+        )
+
+
+def _load_feishu_as_gateway_plugin() -> ModuleType:
+    """Load plugins/platforms/feishu under the gateway's plugin namespace exactly the way
+    ``hermes_cli/plugins_loader.py::_load_directory_module`` does: ``spec_from_file_location``
+    on ``__init__.py`` with the package path set, ``sys.modules`` populated. The adapter
+    module this mints is a DIFFERENT object from the plain ``plugins.platforms.feishu.adapter``
+    the unit tests import — the production layout the v3.2 bug lived in."""
+    import importlib.util
+    from pathlib import Path
+
+    plugin_dir = Path(__file__).resolve().parents[2] / "plugins" / "platforms" / "feishu"
+    if "hermes_plugins" not in sys.modules:
+        parent = ModuleType("hermes_plugins")
+        parent.__path__ = []  # namespace package, like the loader's
+        parent.__package__ = "hermes_plugins"
+        sys.modules["hermes_plugins"] = parent
+    module_name = "hermes_plugins.platforms__feishu"
+    spec = importlib.util.spec_from_file_location(
+        module_name, plugin_dir / "__init__.py", submodule_search_locations=[str(plugin_dir)])
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = module_name
+    module.__path__ = [str(plugin_dir)]
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return sys.modules[f"{module_name}.adapter"]
+
+
+def _restore_gateway_plugin_namespace(saved: dict) -> None:
+    """Undo the gateway-layout load: drop the ``hermes_plugins.*`` sys.modules entries it
+    added and restore any it replaced (the loader's own evict-on-reload behaviour), so the
+    rest of the suite keeps importing the plain ``plugins.platforms.feishu`` modules."""
+    for name in [n for n in sys.modules if n == "hermes_plugins" or n.startswith("hermes_plugins.")]:
+        if name in saved:
+            sys.modules[name] = saved[name]
+        else:
+            del sys.modules[name]
+
+
+@pytest.mark.asyncio
+async def test_update_card_content_builds_sdk_requests_from_the_gateway_plugin_module(monkeypatch):
+    """Regression (agent.log 2026-12-26 14:05→15:29): the gateway loads this plugin as
+    ``hermes_plugins.platforms__feishu`` (plugins_loader), and ``_load_lark_oapi`` binds
+    the lark SDK names into THAT adapter module's globals. ``update_card_content`` used to
+    ``from plugins.platforms.feishu import adapter`` — a SECOND, SDK-unbound copy of the
+    same file — so every card rewrite built a SimpleNamespace the lark client rejects with
+    ``'types.SimpleNamespace' object has no attribute 'token_types'``. The request classes
+    must come from the module that defined the running adapter class. (The same
+    package-path import in ``adapter_choice_cards.py::retire_clarify_card`` is the same
+    class of bug and stays out of scope here.)"""
+    saved = {n: m for n, m in sys.modules.items()
+             if n == "hermes_plugins" or n.startswith("hermes_plugins.")}
+    try:
+        adapter_module = _load_feishu_as_gateway_plugin()
+        from plugins.platforms.feishu import adapter as plain_adapter
+
+        assert adapter_module is not plain_adapter, \
+            "the gateway layout must mint a SECOND adapter module — the production shape"
+
+        # What _load_lark_oapi does on a connected adapter: the SDK names land in the
+        # GATEWAY module's globals, never in the plain-path copy.
+        adapter_module.PatchMessageRequestBody = _FakeSdkRequest
+        adapter_module.PatchMessageRequest = _FakeSdkRequest
+
+        # Production precondition: the plain-path copy is NEVER bound — only the module
+        # that connects gets _load_lark_oapi's globals. The session conftest eagerly binds
+        # this copy for the other tests, so neutralize it here (monkeypatch restores it).
+        monkeypatch.setattr(plain_adapter, "PatchMessageRequestBody", None)
+        monkeypatch.setattr(plain_adapter, "PatchMessageRequest", None)
+
+        adapter = adapter_module.FeishuAdapter(PlatformConfig(enabled=True, token="***"))
+        api = _RecordingPatchAPI()
+        adapter._client = SimpleNamespace(im=SimpleNamespace(v1=SimpleNamespace(message=api)))
+
+        from plugins.platforms.feishu.final_only_card import build_progress_card
+
+        result = await adapter.update_card_content("om_live_1", build_progress_card(ACTIVITY))
+
+        assert result.success is True
+        assert result.message_id == "om_live_1"
+        assert len(api.patched) == 1
+        request = api.patched[0]
+        assert isinstance(request, _FakeSdkRequest), \
+            "a card rewrite must carry the SDK-bound request class, never a SimpleNamespace"
+        assert request.message_id == "om_live_1"
+        assert isinstance(request.request_body, _FakeSdkRequest)
+        assert json.loads(request.request_body.content)["schema"] == "2.0"
+        assert getattr(request.request_body, "msg_type", None) is None, \
+            "the PATCH body is the card JSON only, never a msg_type"
+    finally:
+        _restore_gateway_plugin_namespace(saved)

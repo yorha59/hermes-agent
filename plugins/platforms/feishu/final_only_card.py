@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
+import types
 from typing import Any, Optional
 
 from gateway.platforms.base import SendResult
@@ -219,6 +221,30 @@ class FeishuFinalCardMixin:
         renders the terminal 已结束 state for a card whose final is delivered elsewhere)."""
         return await self.update_card_content(message_id, build_progress_card(activity, closing=closing))
 
+    def _sdk_bound_facade(self) -> types.ModuleType:
+        """The module that DEFINED the running adapter class — the one whose globals
+        ``_load_lark_oapi`` binds the lark SDK names into.
+
+        The gateway loads this plugin as ``hermes_plugins.platforms__feishu.adapter``
+        (plugins_loader's directory-module namespace), so a plain package import
+        ``from plugins.platforms.feishu import adapter`` resolves a SECOND, SDK-unbound
+        copy of this file: its request classes are still None, every card rewrite
+        degrades to a SimpleNamespace and the lark client rejects it with
+        ``'types.SimpleNamespace' object has no attribute 'token_types'``. The bound
+        names live in the module of the class actually running, so resolve the facade
+        from ``type(self).__mro__`` (the mixin and BasePlatformAdapter modules never
+        define SDK names, so the walk lands on the Feishu adapter class). When nothing
+        is bound anywhere (SDK unavailable, plain-import layout), fall back to the
+        package-path import, whose ``_sdk_build`` yields the SimpleNamespace of the
+        previous behaviour.
+        """
+        for klass in type(self).__mro__:
+            module = sys.modules.get(klass.__module__)
+            if module is not None and getattr(module, "PatchMessageRequest", None):
+                return module
+        from plugins.platforms.feishu import adapter as facade
+        return facade
+
     async def update_card_content(self, message_id: str, card: dict) -> SendResult:
         """``im.v1.message.patch`` (PATCH im/v1/messages/:message_id, body is the card JSON
         only): rewrite a card message in place. Never PUT ``update`` — that lane rejects
@@ -229,7 +255,7 @@ class FeishuFinalCardMixin:
         refreshes retry)."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
-        from plugins.platforms.feishu import adapter as facade
+        facade = self._sdk_bound_facade()
 
         body = facade._sdk_build(facade.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False))
         request = facade._sdk_build(facade.PatchMessageRequest, message_id=message_id, request_body=body)
