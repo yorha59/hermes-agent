@@ -5,8 +5,9 @@ the chat free of every other interim surface (gateway/run_turn_final_card.py own
 quieting and the turn's live-card controller); this module owns the delivery shape:
 
 * While the agent works, the single card IS the live surface: a safe progress layout
-  (a status line ``正在处理 · Ns`` plus the recorder's category counts), created early
-  and updated in place, throttled gateway-side.
+  (a status line ``正在处理 · Ns``, a 正在执行 section listing the currently-running
+  tools' safe labels — or — between steps — and the recorder's category counts), created
+  early and updated in place, throttled gateway-side.
 * When the turn ends, the SAME message is rewritten as the final form: the final
   markdown as the only visible body, then an optional default-collapsed ``执行详情``
   panel holding bounded category-level Chinese action summaries and the elapsed time
@@ -55,6 +56,10 @@ _FALLBACK_LABEL_ZH = _CATEGORY_LABELS_ZH["other"]
 # One card body must stay well inside Feishu's card size limit; longer finals go through the
 # plain chunking path, which already handles splitting.
 _MAX_FINAL_TEXT_CHARS = 6000
+# The serialized card (UTF-8 bytes) must stay inside Feishu's PATCH budget: JSON escaping can
+# balloon a ≤6000-char text past the limit, and an over-budget PATCH is simply refused. Oversize
+# builds return None — the same plain-chunking lane as the character cap.
+_MAX_FINAL_CARD_BYTES = 24_000
 # Feishu renders ``config.summary.content`` as the push/notification preview. It carries a
 # bounded single line of the FINAL ANSWER only — never panel details, counts or elapsed —
 # so nothing the user must expand to see leaks into the notification.
@@ -98,6 +103,8 @@ def _activity_lines(activity: Optional[dict]) -> list[str]:
 
 _PROGRESS_STATUS_ZH = "正在处理"
 _CLOSED_STATUS_ZH = "已结束"
+_RUNNING_SECTION_TITLE_ZH = "正在执行"
+_NOTHING_RUNNING_ZH = "—"
 
 
 def compact_elapsed_seconds(seconds: Any) -> str:
@@ -127,19 +134,39 @@ def _progress_category_lines(activity: Optional[dict]) -> list[str]:
     return lines
 
 
+def _running_section_lines(activity: Optional[dict], *, closing: bool) -> list[str]:
+    """The 正在执行 section: what the turn is executing RIGHT NOW, as safe labels. Between
+    steps nothing is running and the section says so with a bare — line; a turn with no tool
+    activity yet (or ever) renders no section, and a closing card omits it (its turn is over).
+    Labels come from the recorder's static table — never a raw tool name."""
+    if closing or not isinstance(activity, dict):
+        return []
+    running = activity.get("running")
+    recent = activity.get("recent")
+    labels = [str(label) for label in running if str(label)] if isinstance(running, list) else []
+    if not labels and not (isinstance(recent, list) and any(recent)):
+        return []  # no tool ever started this turn: the bare status line, as before
+    if not labels:
+        return [_RUNNING_SECTION_TITLE_ZH, f"- {_NOTHING_RUNNING_ZH}"]
+    return [_RUNNING_SECTION_TITLE_ZH, *(f"- {label}" for label in labels)]
+
+
 def build_progress_card(activity: Optional[dict], *, closing: bool = False) -> dict:
     """The SAFE intermediate layout the live card shows while the turn runs (or, with
     ``closing=True``, its terminal state when the final is delivered outside the card):
-    a status line (``正在处理 · Ns`` / ``已结束 · Ns``) plus the recorder's category
-    counts. Same privacy rules as the final panel: category labels, counts and elapsed
-    only — never raw tool names, args, commands, outputs, paths, reasoning or interim
-    prose. A turn with no recorded activity renders the bare status line."""
+    a status line (``正在处理 · Ns`` / ``已结束 · Ns``), the 正在执行 section of safe running
+    labels, then the recorder's category counts. Same privacy rules as the final panel:
+    category labels, running labels, counts and elapsed only — never raw tool names, args,
+    commands, outputs, paths, reasoning or interim prose. A turn with no recorded activity
+    renders the bare status line."""
     categories = activity.get("categories") if isinstance(activity, dict) else None
     if not isinstance(categories, dict):
         categories = {}
     elapsed = activity.get("elapsed_seconds") if isinstance(activity, dict) else 0
     status = _CLOSED_STATUS_ZH if closing else _PROGRESS_STATUS_ZH
-    lines = [f"{status} · {compact_elapsed_seconds(elapsed)}", *_progress_category_lines(activity)]
+    lines = [f"{status} · {compact_elapsed_seconds(elapsed)}"]
+    lines.extend(_running_section_lines(activity, closing=closing))
+    lines.extend(_progress_category_lines(activity))
     return {
         "schema": CARD_SCHEMA_VERSION,
         "config": {"summary": {"content": status}},
@@ -171,13 +198,16 @@ def build_final_only_card(final_text: str, activity: Optional[dict]) -> Optional
             "header": {"title": {"tag": "plain_text", "content": _PANEL_TITLE}},
             "elements": [{"tag": "markdown", "content": "\n".join(panel_lines)}],
         })
-    return {
+    card = {
         "schema": CARD_SCHEMA_VERSION,
         # Notification preview: a bounded single line of the final answer ONLY — the panel
         # lines (categories, counts, elapsed) must never ride the notification.
         "config": {"summary": {"content": _summary_preview(text)}},
         "body": {"elements": elements},
     }
+    if len(json.dumps(card, ensure_ascii=False).encode("utf-8")) > _MAX_FINAL_CARD_BYTES:
+        return None  # over the PATCH byte budget: the plain chunking path, not a refused send
+    return card
 
 
 class FeishuFinalCardMixin:
@@ -210,7 +240,7 @@ class FeishuFinalCardMixin:
                 chat_id=chat_id, msg_type="interactive",
                 payload=json.dumps(card, ensure_ascii=False), reply_to=reply_to, metadata=metadata,
             )
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- the ambiguous outcome is the answer: the ledger redelivers; a raised transport error must not fail the turn
             return SendResult(success=False, error=f"live card create uncertain: {exc}")
         return self._finalize_send_result(response, "live card create failed")
 
@@ -309,9 +339,10 @@ class FeishuFinalCardMixin:
         metadata: Any, reply_to: Optional[str],
     ) -> SendResult:
         """The turn's live card becomes the final (one in-place update); on a definitive
-        rejection the final card is sent fresh — once; on a definitive rejection of THAT,
-        the original plain final — once. A second entry after a delivered final is a
-        no-op (``_hermes_final_card_final_done``): the answer is already on screen.
+        rejection the live card is closed (已结束) first — never left mid-turn — then the final
+        card is sent fresh — once; on a definitive rejection of THAT, the original plain final
+        — once. A second entry after a delivered final is a no-op
+        (``_hermes_final_card_final_done``): the answer is already on screen.
 
         A network/timeout outcome is ambiguous (the card may have landed): re-sending here
         would duplicate it, so the failure is returned for the delivery ledger to redeliver
@@ -324,6 +355,9 @@ class FeishuFinalCardMixin:
             updated = await self._update_live_card_final(delivery_adapter, event, card, live_id)
             if updated is not None:
                 return updated
+            # The rewrite was refused (concurrency, card size, update cap): the live card must not
+            # stay mid-turn forever — close it to 已结束 once, THEN degrade (fresh card / plain).
+            await self._close_live_card_if_any(event)
         try:
             # ONE raw attempt — never ``_feishu_send_with_retry``: every retry mints a fresh
             # message uuid, so re-sending after an ambiguous failure would duplicate a card the
@@ -332,7 +366,7 @@ class FeishuFinalCardMixin:
                 chat_id=event.source.chat_id, msg_type="interactive",
                 payload=json.dumps(card, ensure_ascii=False), reply_to=reply_to, metadata=metadata,
             )
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- ambiguous send outcome: fail the delivery for the ledger instead of risking a duplicate card
             return SendResult(success=False, error=f"final card send uncertain: {exc}")
         card_result = delivery_adapter._finalize_send_result(response, "final card send failed")
         if getattr(card_result, "success", False):
@@ -351,13 +385,16 @@ class FeishuFinalCardMixin:
         final) so the card can never be duplicated here."""
         try:
             result = await delivery_adapter.update_card_content(live_id, card)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- ambiguous update outcome: fail the delivery for the ledger instead of risking a duplicate card
             return SendResult(success=False, error=f"final card update uncertain: {exc}")
         if getattr(result, "success", False):
             event._hermes_final_card_final_done = True
             return result
-        logger.info("[Feishu] Live card final update rejected (%s); sending the final card fresh",
-                    getattr(result, "error", "unknown error"))
+        # A definitive refusal: the live card is closed by the caller before the fallback send —
+        # never a second card attempt against a card that may hold the answer.
+        logger.warning(
+            "[Feishu] Live card final update rejected (%s); closing the live card and sending the final fresh",
+            getattr(result, "error", "unknown error"))
         return None
 
     async def _close_live_card_if_any(self, event: Any) -> None:
@@ -370,7 +407,7 @@ class FeishuFinalCardMixin:
             await self.update_live_progress_card(
                 message_id=live_id, activity=getattr(event, "_hermes_final_card_activity", None),
                 closing=True)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- the close is already the fallback lane; its failure only leaves the card stale, never breaks the final
             logger.debug("[Feishu] Live card close failed: %s", exc)
         # The card is terminal either way: the plain final may follow, nothing else may write it.
         event._hermes_final_card_final_done = True

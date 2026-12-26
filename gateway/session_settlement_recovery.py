@@ -327,6 +327,10 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
         await authority._resolve_settled_waiter(admission_id, response)
         return True
     finally:
+        # Unified zero-leak exit: settled, discarded, unknown, exception or cancellation — the
+        # admission's captured delivery stamps never outlive the settle that owned them (the
+        # waiter hand-back above already consumed them on the one path that used them).
+        authority.forget_delivery_stamps(admission_id)
         # A resolution that raced this drain handed its collection here (``_resolved_unknown``):
         # honour it on every exit, settled or not.
         owed = admission_id in getattr(authority, '_drain_owned_collection', ())

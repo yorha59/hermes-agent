@@ -153,6 +153,50 @@ def _registry(authority, name):
     return found
 
 
+# Delivery stamps the turn's execution sets on the event it runs (the Feishu final-only card's
+# live-card id and activity snapshot). Plain attribute names on purpose: gateway/session_* never
+# imports the plugin that defines them.
+_DELIVERY_STAMP_FIELDS = ('_hermes_final_card_activity', '_hermes_final_card_live_id')
+
+
+def _delivery_stamps(authority):
+    return _registry(authority, 'delivery_stamps')
+
+
+def _capture_delivery_stamps(authority, admission_id, event) -> None:
+    """Record the executed turn's delivery stamps for the event that will deliver its reply.
+
+    A plain {field: value} dict — never the event itself: its text and media must not be pinned
+    by this process-local registry. Taken AFTER the handler returns (the stamps land on the
+    executed event only at the turn's end) and unconditionally: a silent or empty reply still
+    owes its chat the live card's close/rewrite."""
+    stamps = {name: getattr(event, name) for name in _DELIVERY_STAMP_FIELDS
+              if getattr(event, name, None) is not None}
+    if stamps:
+        _delivery_stamps(authority)[admission_id] = stamps
+
+
+def hand_back_delivery_stamps(authority, admission_id, target_event) -> None:
+    """Copy the executed turn's delivery stamps onto the event that delivers its reply (the native
+    waiter's own event). The drain runs a RESTORED copy of the event; stamps set on that copy during
+    the turn (Feishu live-card id / activity snapshot) must reach the adapter's send or it duplicates.
+    Consumed exactly once: the record is popped whether or not a target uses it."""
+    stamps = _delivery_stamps(authority).pop(admission_id, None)
+    if not stamps or target_event is None:
+        return
+    for name, value in stamps.items():
+        setattr(target_event, name, value)
+
+
+def move_delivery_stamps(source, target) -> None:
+    """Move the delivery stamps from the event that waited to the clone that sends (the busy-queue
+    lane): set on the target AND deleted off the source, so one stamp is never spent by both."""
+    for name in _DELIVERY_STAMP_FIELDS:
+        if hasattr(source, name):
+            setattr(target, name, getattr(source, name))
+            delattr(source, name)
+
+
 def waiter_replies(authority):
     """admission -> the reply a live native waiter is about to send, kept only until the drain
     settles the turn, so a turn fenced ``unknown`` can still owe it to the chat."""
@@ -350,6 +394,12 @@ async def execute_admission(authority, ref, row):
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
             response = await authority.runner._handle_message(event)
+            # The turn's delivery stamps (Feishu live-card id / activity snapshot) land on the
+            # executed event only at its end: capture them AFTER the handler returns — and
+            # unconditionally (a silent/empty reply still owes its chat the card's rewrite),
+            # independent of ``native`` and of ``response``: a drain may hand the delivery back
+            # to a waiter registered after the turn started.
+            _capture_delivery_stamps(authority, row['admission_id'], event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.
@@ -390,6 +440,8 @@ async def execute_admission(authority, ref, row):
             _take_post_delivery(authority, row['admission_id'], event.source, route)
         if not handed:
             await _release_turn_marker(authority, event)
+            # The turn never reached settlement: nothing will hand these stamps to a waiter.
+            _delivery_stamps(authority).pop(row['admission_id'], None)
         executing_admission.reset(token)
         execution_result.reset(result_token)
         api_execution.reset(api_token)
@@ -521,6 +573,9 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             response = await adapter._message_handler(event)
             # The ledgered send releases the marker off the event it sends.
             _move_marker(event, delivery_event)
+            # The turn's delivery stamps reached ``event`` (the adopter) at settle; the CLONE below
+            # is what sends — move them too, or a busy-queued message still mints a second card.
+            move_delivery_stamps(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             await deliver_response(adapter, delivery_event, session_key, response)
         except Exception as exc:
@@ -534,6 +589,12 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             # which listens on the adopter (``event``).
             await adapter._release_turn_marker(delivery_event)
             await adapter._release_turn_marker(event)
+            # A delivery event is single-use: the one-shot final-card stamps must not survive
+            # onto a later send of the same object (a stale ``_hermes_final_card_final_done``
+            # would swallow its next reply outright).
+            from gateway.run_turn_final_card import clear_final_card_stamps
+            clear_final_card_stamps(delivery_event)
+            clear_final_card_stamps(event)
 
     token, commit_token = busy_acceptance.set(accepted), busy_commit.set(committed)
     try:

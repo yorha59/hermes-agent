@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- already over its branch ratchet at HEAD (2274 vs a 2208 cap); the v3.3 review fixes (queued-lane final-card stamps, abnormal-exit live-card close) belong to the turn lifecycle this file owns
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -14,6 +15,7 @@ import inspect
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from agent.i18n import t
@@ -1643,8 +1645,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _run_agent_deliver_first_response(
         self, turn_ctx: TurnContext, adapter: Any, response: Any, result: Any, stream_task: Any,
+        final_card_stamps: Optional[tuple] = None,
     ) -> None:
-        """Deliver the first response before a queued follow-up runs, unless streaming already did."""
+        """Deliver the first response before a queued follow-up runs, unless streaming already did.
+
+        ``final_card_stamps`` (the Feishu final-only turn's live-card id + activity snapshot)
+        ride the queued lane's own final send so the first turn rewrites ITS card in place —
+        one card per turn, never a close plus a second card. When no first text is sent the
+        stamps are never spent, so the live card is closed instead."""
         if turn_ctx.mute_notification_reply:
             return
         session_key = turn_ctx.session_key
@@ -1699,6 +1707,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+                    final_card_stamps=final_card_stamps,
                 )
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
@@ -1714,6 +1723,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The queued lane already uploaded this response's MEDIA: attachments; without
                     # this the completion path's already_sent rescan uploads every file twice.
                     result["media_already_delivered"] = _deliver_media
+        elif final_card_stamps is not None:
+            # Stamps were handed for an in-place rewrite that will now never happen (silence,
+            # an empty first response): close the live card instead of leaving it mid-turn.
+            await close_final_card_live(turn_ctx)
+        if final_card_stamps is not None:
+            # The card's fate is sealed (rewritten by the send above, or closed above): no
+            # controller write — a cleanup close() would overwrite the answer with 已结束.
+            _live = getattr(turn_ctx, "final_card_live", None)
+            if _live is not None:
+                _live.hand_delivered()
         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)
         if callable(_bg_cb):
@@ -1736,10 +1755,26 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         )
         logger.debug("Processing pending message: '%s...'", pending[:40])
 
-        # Feishu final-only live card: this turn's final is delivered (or, when interrupted,
-        # discarded) by the queued lane outside the card — the card must not keep claiming
-        # 正在处理. Best-effort, before every exit below (depth cap, interrupt, hand-off).
-        await close_final_card_live(turn_ctx)
+        # Feishu final-only live card: wait out the ONE in-flight create/refresh FIRST — its HTTP
+        # is already on the wire and lands regardless of the loop's cancellation. Then either the
+        # queued lane's own final send rewrites the card in place (a non-interrupted turn with a
+        # live id: the id and the recorder snapshot ride the synthetic event of
+        # ``_send_queued_final_text`` — ONE card per turn) or the card is closed (已结束): never
+        # left claiming 正在处理. Every exit that never rewrites it (interrupted, depth cap, no
+        # first text) closes it here or in the delivery's own no-text branch.
+        _live = getattr(turn_ctx, "final_card_live", None)
+        _card_stamps = None
+        if _live is not None:
+            with suppress(Exception):
+                await _live.stop_and_wait()
+            _delivery_result = response if isinstance(response, dict) else (result or {})
+            if (not result.get("interrupted") and _live.message_id
+                    and str(_delivery_result.get("final_response") or "").strip()):
+                _recorder = getattr(turn_ctx, "final_card_recorder", None)
+                _card_stamps = (_live.message_id,
+                                _recorder.snapshot() if _recorder is not None else None)
+            else:
+                await close_final_card_live(turn_ctx)
 
         # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
         _active = getattr(adapter, "_active_sessions", None) if adapter else None
@@ -1762,7 +1797,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # the post-delivery callback: the follow-up returns early, so the normal-path
             # registration after it would never run and the bubbles stayed up.
             register_bubble_cleanup(response, turn_ctx)
-            await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
+            await self._run_agent_deliver_first_response(
+                turn_ctx, adapter, response, result, stream_task, final_card_stamps=_card_stamps)
 
         updated_history = result.get("messages", history)
         next_source, next_message, next_session_key = source, pending, session_key
@@ -1895,6 +1931,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,
         _notify_task: asyncio.Task, tracking_task: asyncio.Task, stream_task: Any,
+        close_live_card: bool = False,
     ) -> None:
         """``finally`` half of a turn: cancel background tasks, flush stream, release the session slot."""
         stream_consumer_holder, session_key = turn_ctx.stream_consumer_holder, turn_ctx.session_key
@@ -1904,8 +1941,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Feishu final-only live card: its update task dies with the turn — the final delivery
         # (normal path, stamped live id) or the queued-lane close owns the card from here. Covers
         # every exit, including exceptions that skip stamping (the card lane never leaks a task).
+        # An abnormal exit (close_live_card: the turn unwinds an exception, so nothing later
+        # rewrites the card) additionally closes it: a quiet 已结束 beats 正在处理 forever.
+        # hand_delivered() guards the one exception: a card whose rewrite another lane owns.
         _live_card = getattr(turn_ctx, "final_card_live", None)
-        if _live_card is not None:
+        if _live_card is None:
+            pass
+        elif close_live_card:
+            with suppress(Exception):
+                await _live_card.close()
+        else:
             _live_card.stop()
 
         if stream_task:
@@ -2243,6 +2288,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
+        # Pre-set for the finally: an exception before the drain leaves them unbound otherwise.
+        pending_event, pending = None, None
         try:
             # run_sync is TurnRunner.run_sync (bound method; executor call unchanged).
             worker = self._run_agent_start_turn_worker(turn_ctx, turn_runner.run_sync)
@@ -2266,9 +2313,21 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._run_agent_cleanup_turn_tasks(
                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
+                # A turn exiting through an exception (never stamped, never handed to the queued
+                # lane) must not leave its live card claiming 正在处理 forever: close it here.
+                close_live_card=sys.exc_info()[0] is not None,
             )
 
         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
+        # Feishu final-only live card: join the ONE in-flight create/refresh BEFORE the stamps
+        # are taken. Its HTTP is on the wire and lands regardless of the loop's cancellation: a
+        # create finishing late must still hand its message id to this final rewrite (no second
+        # card, no permanent 正在处理), and a lagging 正在处理 refresh must land BEFORE the final
+        # rewrite, never after it (a late one would overwrite the answer back to mid-turn).
+        _live = getattr(turn_ctx, "final_card_live", None)
+        if _live is not None:
+            with suppress(Exception):
+                await _live.stop_and_wait()
         stamp_final_card_activity(response, turn_ctx)
         return response

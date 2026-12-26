@@ -13,8 +13,9 @@ send), driven by this module's ``TurnLiveCardController`` through duck-typed ada
 seams (the card JSON is built plugin-side; the gateway never imports the plugin), and
 finalized by the adapter's final send (plugins/platforms/feishu/final_only_card.py).
 
-The snapshot is category-level by construction: raw tool names, arguments, outputs,
-commands, reasoning and interim prose are never recorded, so nothing downstream can leak
+The snapshot is category-level and name-level by construction: raw tool names, arguments,
+outputs, commands, reasoning and interim prose are never recorded — only category counts,
+and labels mapped from tool names through a static table — so nothing downstream can leak
 them. Per-turn isolation: the recorder and the live-card controller live on the
 ``TurnContext``; no chat- or session-scoped state is shared between turns.
 """
@@ -51,6 +52,35 @@ _MAX_CATEGORIES = 8
 # "_thinking" is assistant scratch text, not an action. Neither counts as tool activity.
 _UNCOUNTED_TOOLS = frozenset({"clarify", "_thinking"})
 
+# Safe activity labels for the live card's 正在执行 section: the tool NAME ONLY, mapped through
+# this static table to a Chinese verb phrase (exact names first, then prefixes). Raw names,
+# arguments, previews and outputs are never read — the label is all that can ever leave.
+_TOOL_LABEL_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+    (("terminal", "read_terminal", "close_terminal", "execute_code", "process_manage"), (), "执行命令"),
+    (("web_search",), (), "搜索网页"),
+    (("web_extract", "fetch"), (), "读取网页"),
+    (("read_file",), (), "读取文件"),
+    (("write_file", "edit_file"), (), "写入文件"),
+    (("delegate_task",), (), "派发子任务"),
+    ((), ("feishu", "lark"), "飞书操作"),
+    ((), ("browser", "tab"), "操作浏览器"),
+)
+_FALLBACK_TOOL_LABEL = "其他操作"
+
+
+def safe_tool_label(tool_name: Any) -> str:
+    """The tool NAME's safe Chinese verb phrase ("" for names that are not tool activity)."""
+    name = str(tool_name or "").strip().lower()
+    if not name or name in _UNCOUNTED_TOOLS:
+        return ""
+    for exacts, _prefixes, label in _TOOL_LABEL_RULES:
+        if name in exacts:
+            return label
+    for _exacts, prefixes, label in _TOOL_LABEL_RULES:
+        if any(name.startswith(prefix) for prefix in prefixes):
+            return label
+    return _FALLBACK_TOOL_LABEL
+
 
 def classify_tool_name(tool_name: Any) -> str:
     """Map a tool name onto its activity category key (``""`` = do not count)."""
@@ -71,28 +101,62 @@ class TurnFinalCardRecorder:
 
     ``note_tool_started`` fires on the agent's worker thread, the snapshot is taken on the
     executor thread after ``run_conversation`` returns — the lock keeps the counts coherent.
+    Besides the category counts it keeps a bounded "recent" list of safe labels and tracks
+    which tool names are still running (started, not yet finished): the live card's 正在执行
+    section renders those, still name-level only — never args, previews or outputs.
     """
 
-    __slots__ = ("_categories", "_lock", "_started")
+    # Recent-activity labels kept (newest last); the snapshot exposes the last 3.
+    _RECENT_MAX = 5
+    _RECENT_SNAPSHOT_MAX = 3
+    _RUNNING_SNAPSHOT_MAX = 3
+
+    __slots__ = ("_categories", "_lock", "_recent", "_running", "_started")
 
     def __init__(self) -> None:
         self._categories: dict[str, int] = {}
+        self._recent: list[str] = []
+        self._running: dict[str, int] = {}  # tool name -> open calls (insertion order: first start)
         self._lock = threading.Lock()
         self._started = time.monotonic()
 
     def note_tool_started(self, tool_name: Any) -> None:
         category = classify_tool_name(tool_name)
-        if not category:
-            return
+        label = safe_tool_label(tool_name)
+        name = str(tool_name or "")
         with self._lock:
-            if category not in self._categories and len(self._categories) >= _MAX_CATEGORIES:
-                category = "other"
-            self._categories[category] = self._categories.get(category, 0) + 1
+            if category:
+                if category not in self._categories and len(self._categories) >= _MAX_CATEGORIES:
+                    category = "other"
+                self._categories[category] = self._categories.get(category, 0) + 1
+            if label:
+                self._running[name] = self._running.get(name, 0) + 1
+                self._recent.append(label)
+                del self._recent[:-self._RECENT_MAX]  # bounded, newest last
+
+    def note_tool_finished(self, tool_name: Any) -> None:
+        """A tool call returned (or failed): its name leaves the running set once every open
+        call of it has. A finish without a matching start is a no-op, never negative."""
+        name = str(tool_name or "")
+        with self._lock:
+            open_calls = self._running.get(name, 0)
+            if open_calls <= 1:
+                self._running.pop(name, None)
+            else:
+                self._running[name] = open_calls - 1
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             categories = dict(self._categories)
-        return {"categories": categories, "elapsed_seconds": max(0.0, time.monotonic() - self._started)}
+            recent = list(self._recent[-self._RECENT_SNAPSHOT_MAX:])
+            seen, running = set(), []
+            for name in self._running:
+                label = safe_tool_label(name)
+                if label and label not in seen:
+                    seen.add(label)
+                    running.append(label)
+        return {"categories": categories, "elapsed_seconds": max(0.0, time.monotonic() - self._started),
+                "running": running[: self._RUNNING_SNAPSHOT_MAX], "recent": recent}
 
 
 def final_only_card_active(source: Any) -> bool:
@@ -178,6 +242,23 @@ def attach_event_activity(event: Any, agent_result: Any) -> None:
         event._hermes_final_card_live_id = live_id
 
 
+# The one-shot final-card attributes a delivery event carries (two written by
+# ``attach_event_activity``, the completion flag by the plugin's final send).
+_FINAL_CARD_EVENT_FIELDS = ('_hermes_final_card_activity', '_hermes_final_card_live_id',
+                           '_hermes_final_card_final_done')
+
+
+def clear_final_card_stamps(event: Any) -> None:
+    """Drop the one-shot final-card attributes off a delivery event.
+
+    A delivery event is single-use: a reused object must not swallow its next reply with a
+    stale ``_hermes_final_card_final_done`` (the plugin's send short-circuits on it) or aim a
+    later final at a retired live card with a stale id."""
+    for name in _FINAL_CARD_EVENT_FIELDS:
+        if hasattr(event, name):
+            delattr(event, name)
+
+
 # ── the live card (v3): ONE interactive card message per final-only turn ─────────────
 
 # A turn shorter than this never mints an intermediate card (it would be created only to
@@ -203,9 +284,10 @@ class TurnLiveCardController:
     """
 
     __slots__ = (
-        "_adapter", "_chat_id", "_clock", "_create_delay", "_interval", "_last_fingerprint",
-        "_last_update_ts", "_lock", "_message_id", "_metadata", "_recorder", "_reply_to",
-        "_schedule", "_state", "_still_current", "_task", "_update_failures", "_updates", "_wakeup",
+        "_adapter", "_chat_id", "_clock", "_create_delay", "_hand_delivered", "_inflight",
+        "_interval", "_last_fingerprint", "_last_update_ts", "_lock", "_message_id", "_metadata",
+        "_recorder", "_reply_to", "_schedule", "_state", "_still_current", "_task",
+        "_update_failures", "_updates", "_wakeup",
     )
 
     def __init__(
@@ -230,6 +312,8 @@ class TurnLiveCardController:
         self._message_id: Optional[str] = None
         self._task: Optional[Any] = None
         self._wakeup: Optional[asyncio.Event] = None  # loop-owned
+        self._inflight: Optional[asyncio.Future] = None  # the ONE request on the wire, shielded
+        self._hand_delivered = False  # the card's final rewrite belongs to another lane
         self._last_fingerprint: Any = None
         self._last_update_ts: Optional[float] = None
         self._update_failures = 0
@@ -264,9 +348,14 @@ class TurnLiveCardController:
             return self._updates
 
     async def _kick(self) -> None:
-        if self._task is None and self._wakeup is None:
+        if self._wakeup is None:
             self._wakeup = asyncio.Event()
+        if self._task is None:
             self._task = asyncio.create_task(self._run())
+        else:
+            # Wake the throttle sleep NOW: without this the loop idles out its whole window on
+            # every signal and a tool finishing mid-window never refreshes the running list.
+            self._wakeup.set()
 
     async def _run(self) -> None:
         try:
@@ -299,31 +388,51 @@ class TurnLiveCardController:
 
     async def _create(self) -> bool:
         """The ONE create. Any failure (rejected or ambiguous) keeps the turn on the v2
-        single-final-send path — the answer is never at risk."""
+        single-final-send path — the answer is never at risk.
+
+        The network await is SHIELDED and tracked as ``_inflight``: a stop() mid-request cancels
+        only the loop, never the request already on the wire — the request task itself records
+        the minted message id when it lands (even once the turn has ended), so the final rewrites
+        THAT card instead of minting a second while the first stays 正在处理 forever."""
         snapshot = self._recorder.snapshot()
-        try:
-            result = await self._adapter.create_live_progress_card(
-                chat_id=self._chat_id, reply_to=self._reply_to, metadata=self._metadata,
-                activity=snapshot)
-        except Exception as exc:
-            logger.debug("live card create failed: %s", exc)
-            result = None
-        message_id = str(getattr(result, "message_id", "") or "")
-        if not (getattr(result, "success", False) and message_id):
+        self._inflight = asyncio.ensure_future(self._create_request(snapshot))
+        result = await asyncio.shield(self._inflight)
+        if result is None:
             with self._lock:
-                self._state = "dead"
+                if self._state == "idle":
+                    self._state = "dead"
             return False
-        with self._lock:
-            self._state = "live"
-            self._message_id = message_id
         # The create rendered this snapshot: the next refresh only fires when the rendered
         # content actually changes (the throttle window itself applies to updates only).
         self._last_fingerprint = self._fingerprint(snapshot)
         return True
 
+    async def _create_request(self, snapshot: dict) -> Any:
+        """The create request as its own task: runs to completion even when the refresh loop
+        that awaited it was cancelled mid-shield (the HTTP is already out; the card will exist)."""
+        try:
+            result = await self._adapter.create_live_progress_card(
+                chat_id=self._chat_id, reply_to=self._reply_to, metadata=self._metadata,
+                activity=snapshot)
+        except Exception as exc:  # health: allow BLE001 -- best-effort card create: any transport failure degrades to the v2 single-final path, never fails the turn
+            logger.debug("live card create failed: %s", exc)
+            return None
+        message_id = str(getattr(result, "message_id", "") or "")
+        if not (getattr(result, "success", False) and message_id):
+            return None
+        with self._lock:
+            if self._state == "idle":
+                self._state = "live"
+            # Written even when the turn already ended (state "done"): the card exists on the
+            # server and the final rewrite must find it — never a second card.
+            self._message_id = message_id
+        return result
+
     async def _refresh(self) -> None:
         """One throttled in-place update: skipped when the rendered content is unchanged
-        or the throttle window since the last update has not elapsed."""
+        or the throttle window since the last update has not elapsed. The network await is
+        SHIELDED and tracked as ``_inflight`` so a stop() can cancel the loop but never the
+        request on the wire — ``stop_and_wait`` bounds it instead."""
         snapshot = self._recorder.snapshot()
         fingerprint = self._fingerprint(snapshot)
         if fingerprint == self._last_fingerprint:
@@ -331,12 +440,8 @@ class TurnLiveCardController:
         now = self._clock()
         if self._last_update_ts is not None and now - self._last_update_ts < self._interval:
             return
-        try:
-            result = await self._adapter.update_live_progress_card(
-                message_id=self.message_id, activity=snapshot)
-        except Exception as exc:
-            logger.debug("live card update failed: %s", exc)
-            result = None
+        self._inflight = asyncio.ensure_future(self._refresh_request(snapshot))
+        result = await asyncio.shield(self._inflight)
         if getattr(result, "success", False):
             self._last_fingerprint = fingerprint
             self._last_update_ts = self._clock()
@@ -351,18 +456,56 @@ class TurnLiveCardController:
             with self._lock:
                 self._state = "dead"
 
+    async def _refresh_request(self, snapshot: dict) -> Any:
+        """The refresh request as its own task (see ``_create_request``): completes even when
+        the loop that awaited it was cancelled — a refresh that lands AFTER the final rewrite
+        would overwrite the answer back to 正在处理, which ``stop_and_wait`` prevents by ordering."""
+        try:
+            return await self._adapter.update_live_progress_card(
+                message_id=self.message_id, activity=snapshot)
+        except Exception as exc:  # health: allow BLE001 -- best-effort card refresh: a transport failure stops refreshing, never fails the turn
+            logger.debug("live card update failed: %s", exc)
+            return None
+
     def stop(self) -> None:
         """No further intermediate updates: the turn has its result and the final delivery
-        owns the card from here. Idempotent; safe from any thread."""
+        owns the card from here. Idempotent; safe from any thread. The ONE request already on
+        the wire keeps running (shielded) — ``stop_and_wait`` is the bounded join for it."""
         with self._lock:
             if self._state == "done":
                 return
             self._state = "done"
         self._cancel_task()
 
+    async def stop_and_wait(self, timeout: float = 3.0) -> None:
+        """``stop()`` the loop, then wait out the ONE request already on the wire (a create or
+        refresh that was in flight when the turn ended): its HTTP cannot be cancelled, only
+        bounded. A create finishing late still recorded its message id, so the final rewrites
+        that card (no second card, no permanent 正在处理); a lagging refresh lands BEFORE the
+        final rewrite, never after it (a late one would overwrite the answer back to mid-turn)."""
+        self.stop()
+        inflight = self._inflight
+        if inflight is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(inflight), timeout)
+        except (asyncio.CancelledError, TimeoutError, Exception):  # health: allow BLE001 S110 -- the join is best-effort by design: bounded (the turn ends even if the wire never answers), and a swallowed cancellation keeps the turn's own unwind intact
+            pass
+
+    def hand_delivered(self) -> None:
+        """The card's final rewrite was handed to another delivery lane (the queued
+        first-response send): the controller never writes it again — a ``close()`` now would
+        overwrite the answer with 已结束."""
+        with self._lock:
+            self._hand_delivered = True
+        self.stop()
+
     async def close(self) -> None:
         """Terminal state for a live card whose final is NOT delivered through the card
         (queued-lane plain send, interrupted turn): one best-effort 已结束 rewrite."""
+        with self._lock:
+            if self._hand_delivered:
+                return
         self.stop()
         live_id = self.message_id
         if not live_id:
@@ -370,7 +513,7 @@ class TurnLiveCardController:
         try:
             await self._adapter.update_live_progress_card(
                 message_id=live_id, activity=self._recorder.snapshot(), closing=True)
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- best-effort card close: closing is already the fallback; a failure here has nothing left to degrade to
             logger.debug("live card close failed: %s", exc)
 
     def _cancel_task(self) -> None:
@@ -380,13 +523,18 @@ class TurnLiveCardController:
 
     @staticmethod
     def _fingerprint(snapshot: dict) -> Any:
-        """What the card renders, quantized: category items + whole seconds of elapsed."""
+        """What the card renders, quantized: category items, the running/recent safe labels and
+        whole seconds of elapsed — so a tool starting or finishing (the running list changes)
+        refreshes the card as soon as the throttle window opens, never as an unchanged skip."""
+        def _labels(key):
+            value = snapshot.get(key) if isinstance(snapshot, dict) else None
+            return tuple(str(item) for item in value) if isinstance(value, list) else ()
         categories = snapshot.get("categories") if isinstance(snapshot, dict) else None
         items = tuple(sorted((str(k), int(v)) for k, v in categories.items())) \
             if isinstance(categories, dict) else ()
         elapsed = int(float(snapshot.get("elapsed_seconds") or 0.0)) \
             if isinstance(snapshot, dict) else 0
-        return (items, elapsed)
+        return (items, _labels("running"), _labels("recent"), elapsed)
 
 
 def open_final_card_live(adapter: Any, turn_ctx: Any) -> Any:

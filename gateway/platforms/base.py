@@ -4444,6 +4444,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 response = None
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
+                # No reply will ever rewrite the turn's live card (silent/stale/interrupted exit):
+                # close it here so it cannot claim 正在处理 forever (Feishu final-only turns).
+                _close_live = getattr(self, "_close_live_card_if_any", None)
+                if _close_live is not None:
+                    with contextlib.suppress(Exception):
+                        await _close_live(event)
             else:
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)
@@ -4483,6 +4489,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery)
+                elif _tts_caption_delivered:
+                    # The spoken caption IS this turn's final: the card lane's final never lands,
+                    # so the turn's live card (if any) must not stay mid-turn.
+                    _close_live = getattr(self, "_close_live_card_if_any", None)
+                    if _close_live is not None:
+                        with contextlib.suppress(Exception):
+                            await _close_live(event)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
                     anything_sent=delivery_attempted or _tts_caption_delivered,
@@ -4525,6 +4538,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         finally:
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
+            # The one-shot final-card stamps die with this delivery too: a reused event object
+            # must not swallow its next reply with a stale ``_hermes_final_card_final_done``
+            # (the plugin's send short-circuits on it) or aim a later final at a retired card.
+            from gateway.run_turn_final_card import clear_final_card_stamps
+            clear_final_card_stamps(event)
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it alive.
             await self._stop_typing_refresh(event.source.chat_id, typing_task, metadata=_typing_metadata)
             await self._fire_post_delivery_callback(session_key, interrupt_event)
@@ -4534,40 +4552,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             await self._flush_text_debounce_now(session_key)
             self._finish_session_task(session_key, interrupt_event)
 
-    _REQUEUE_BACKOFF_INITIAL_SECONDS = 0.25
-    # Kept at 1s: nothing wakes the back-off sleep, so a genuine message merged into the slot
-    # meanwhile waits out the remainder; 1 dispatch/s is still ~250x below the unbounded loop.
-    _REQUEUE_BACKOFF_MAX_SECONDS = 1.0
-
     def _requeue_backoff_delay(self, session_key: str, pending_event: MessageEvent,
                                dispatched_event: MessageEvent) -> float:
-        """Delay before re-dispatching the queued follow-up.
-
-        Only the event this task just dispatched coming straight back backs off: the same
-        ``message_id``, or for an id-less event the same ``timestamp`` (rewrite-hook
-        ``dataclasses.replace`` copies keep both; a genuine new message gets a fresh timestamp).
-        The handler put it back because the session is busy elsewhere, and re-dispatching it at
-        once hot-loops for the whole busy window (#123229). Any other follow-up resets the counter
-        and runs immediately. The first bounce stays immediate (restart auto-resume relies on one
-        self-bounce), then back off exponentially to a cap. Defers, never drops."""
-        # The identical object always matches too: its id equals itself, and when empty the
-        # timestamp comparison does.
-        same = (pending_event.message_id == dispatched_event.message_id
-                and (bool(pending_event.message_id)
-                     or pending_event.timestamp == dispatched_event.timestamp))
-        if not same:
-            self._requeue_counts.pop(session_key, None)
-            return 0.0
-        attempts = self._requeue_counts.get(session_key, 0)
-        self._requeue_counts[session_key] = attempts + 1
-        if attempts == 0:
-            return 0.0
-        delay = jittered_backoff(attempts, base_delay=self._REQUEUE_BACKOFF_INITIAL_SECONDS,
-                                 max_delay=self._REQUEUE_BACKOFF_MAX_SECONDS, jitter_ratio=0.0)
-        (logger.info if attempts == 1 else logger.debug)(
-            "[%s] Handler re-queued a pending event for %s again (session busy elsewhere); "
-            "backing off %.2fs", self.name, session_key, delay)
-        return delay
+        """Delay before re-dispatching the queued follow-up (moved to
+        ``platforms/base_requeue_backoff.py``; see that module for the rationale)."""
+        from gateway.platforms.base_requeue_backoff import requeue_backoff_delay
+        return requeue_backoff_delay(self, session_key, pending_event, dispatched_event)
 
     def _spawn_drain_task(self, pending_event: MessageEvent, session_key: str,
                           delay: float = 0.0) -> None:

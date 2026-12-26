@@ -272,6 +272,14 @@ class SessionAuthority:
     def physical_target(self, ref):
         return self.db.get_compression_tip(ref.session_id) or ref.session_id
 
+    def forget_delivery_stamps(self, admission_id):
+        """Drop an admission's captured delivery stamps (its waiter was released without a
+        delivery that could use them, or settle handed them back already). Mirrors the waiter's
+        own lifetime so the process-local registry cannot outgrow it."""
+        stamps = getattr(self, 'delivery_stamps', None)
+        if stamps is not None:
+            stamps.pop(admission_id, None)
+
     def register(self, source):
         return self._publish_route(source, *self._reserve_route(source))
 
@@ -514,6 +522,7 @@ class SessionAuthority:
                 continue
             self.native_waiters.discard(admission_id)
             waiter = self.waiters.pop(admission_id, None)
+            self.forget_delivery_stamps(admission_id)
             if waiter is not None and not waiter.done():
                 waiter.set_exception(RuntimeStoreError(reason))
 
@@ -861,6 +870,7 @@ class SessionAuthority:
         self.native_waiters.discard(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
+        self.forget_delivery_stamps(admission_id)
         if waiter is not None and not waiter.done():
             waiter.set_result(None)
         # A paused drain (preclaim refusal on this head) ended its task; the successors
@@ -1209,6 +1219,7 @@ class SessionAuthority:
             return False
         if admission_id in self.cancel_obligations:
             waiter = self.waiters.pop(admission_id, None)
+            self.forget_delivery_stamps(admission_id)
             if waiter is not None and not waiter.done():
                 waiter.set_exception(RuntimeStoreError(reason))
             self._settle_cancelled(ref, admission_id)
@@ -1403,7 +1414,13 @@ class SessionAuthority:
             released = adopter._gateway_marker_released = asyncio.Event()
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
+            self.forget_delivery_stamps(admission_id)  # no adapter lifecycle will deliver from it
             return
+        # v3.3: the executed turn ran a restored copy of this event; its delivery stamps (the
+        # Feishu final card's live id / activity snapshot) must reach the event the waiter's own
+        # send reads, or the final mints a second card instead of rewriting the live one.
+        from gateway.session_ingress import hand_back_delivery_stamps
+        hand_back_delivery_stamps(self, admission_id, adopter)
         waiter.set_result(response)
         if released is not None and not (self.runner._draining or self.retiring):
             with contextlib.suppress(TimeoutError):

@@ -204,13 +204,17 @@ class GatewayTurnProgressMixin:
         # before every display gate — the recorder is what makes "no interim sends" still yield
         # an activity summary — and reads the tool NAME only, never preview/args.
         recorder = getattr(ctx, "final_card_recorder", None)  # getattr: legacy ctx / test doubles lack the attr
-        if recorder is not None and event_type == "tool.started" and tool_name:
-            recorder.note_tool_started(tool_name)
+        if recorder is not None and tool_name:
+            if event_type == "tool.started":
+                recorder.note_tool_started(tool_name)
+            elif event_type == "tool.completed":
+                recorder.note_tool_finished(tool_name)
         # The live card's existence signal: a tallied tool or the assistant's first token
-        # (the _thinking hop below). Reads nothing beyond the event type/name; the card
-        # content itself comes only from the recorder snapshot.
+        # (the _thinking hop below), and a tool finishing (the running list shrinks). Reads
+        # nothing beyond the event type/name; the card content itself comes only from the
+        # recorder snapshot.
         live = getattr(ctx, "final_card_live", None)
-        if live is not None and (event_type == "tool.started" or event_type == "_thinking"):
+        if live is not None and (event_type in ("tool.started", "tool.completed") or event_type == "_thinking"):
             live.note_progress()
         if local_viewer_turn(self):
             try:
