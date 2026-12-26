@@ -47,25 +47,29 @@ ACTIVITY = {"categories": {"terminal": 2, "web": 1, "files": 1}, "elapsed_second
 
 
 class _FakeMessageAPI:
-    """Transport double: records create/reply/update with their built SDK requests."""
+    """Transport double: records create/reply/patch (and the PUT update lane a card
+    rewrite must never use) with their built SDK requests. The real API shapes are
+    modelled exactly: PUT ``im.v1.message.update`` rejects ``msg_type=interactive`` with
+    ``[230001] invalid msg_type``, while PATCH ``im.v1.message.patch`` takes ``content``
+    only and rejects any body that still carries a msg_type (the PUT shape)."""
 
     def __init__(self, *, create_outcome: str = "ok", update_outcome: str = "ok",
                  reject_interactive: int = 0):
         self.calls: list[dict] = []
         self.create_outcome = create_outcome
-        self.update_outcome = update_outcome
+        self.update_outcome = update_outcome  # outcome of a card REWRITE (the PATCH lane)
         self.reject_interactive = reject_interactive  # first N interactive creates/replies
 
     @staticmethod
     def _ok() -> SimpleNamespace:
         return SimpleNamespace(
             success=lambda: True, code=0, msg="ok",
-            data=SimpleNamespace(message_id="om_new_1"),
+            data=SimpleNamespace(message_id="om_new_1", parent_id=None),
         )
 
     @staticmethod
-    def _reject() -> SimpleNamespace:
-        return SimpleNamespace(success=lambda: False, code=230001, msg="invalid card content")
+    def _reject(msg: str = "invalid card content") -> SimpleNamespace:
+        return SimpleNamespace(success=lambda: False, code=230001, msg=msg)
 
     def _create_outcome_for(self, request, api: str) -> Optional[SimpleNamespace]:
         """Shared send rules: a raised create/reply, or a rejected interactive send (every
@@ -91,7 +95,25 @@ class _FakeMessageAPI:
         return rejected if rejected is not None else self._ok()
 
     def update(self, request) -> SimpleNamespace:
+        """PUT im/v1/messages/:id — the real API's answer to a card rewrite sent the wrong
+        way: ``[230001] invalid msg_type`` (so the old PUT code path fails). Text updates
+        keep the ordinary outcome."""
         self.calls.append({"api": "update", "request": request})
+        if getattr(request.request_body, "msg_type", "") == "interactive":
+            return self._reject("invalid msg_type")
+        if self.update_outcome == "raise":
+            raise TimeoutError("network timeout")
+        if self.update_outcome == "reject":
+            return self._reject()
+        return self._ok()
+
+    def patch(self, request) -> SimpleNamespace:
+        """PATCH im/v1/messages/:id — the only legal card rewrite: the body carries
+        ``content`` alone; a body still carrying msg_type is the PUT shape and is
+        rejected exactly like the real API."""
+        self.calls.append({"api": "patch", "request": request})
+        if getattr(request.request_body, "msg_type", None) is not None:
+            return self._reject("invalid msg_type")
         if self.update_outcome == "raise":
             raise TimeoutError("network timeout")
         if self.update_outcome == "reject":
@@ -1047,7 +1069,8 @@ def _tighten_live_card_cadence(monkeypatch, *, create_delay: float = 0.05, inter
 
 
 def _counts(api) -> dict[str, int]:
-    return {kind: sum(1 for c in api.calls if c["api"] == kind) for kind in ("create", "reply", "update")}
+    return {kind: sum(1 for c in api.calls if c["api"] == kind)
+            for kind in ("create", "reply", "update", "patch")}
 
 
 async def _deliver_final(adapter, result, *, final_text: str = FINAL_TEXT):
@@ -1083,7 +1106,8 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
     assert live_id == "om_new_1", "the turn's live card id must ride the result for the final rewrite"
     sent = _counts(api)
     assert sent["create"] + sent["reply"] == 1, "exactly ONE card message is ever created"
-    assert sent["update"] >= 1, "a long working turn must refresh the card in place at least once"
+    assert sent["patch"] >= 1, "a long working turn must refresh the card in place at least once"
+    assert sent["update"] == 0, "a card rewrite is a PATCH, never the PUT update lane"
     # The create is reply-anchored to the triggering message, like every final-only send.
     first = api.calls[0]
     assert first["api"] == "reply" and first["request"].message_id == "om_trigger_1"
@@ -1093,13 +1117,15 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
     event, send_result = await _deliver_final(adapter, result)
 
     assert send_result.success is True
-    assert len(api.calls) == calls_before_final + 1, "the final is ONE in-place update, nothing else"
+    assert len(api.calls) == calls_before_final + 1, "the final is ONE in-place rewrite, nothing else"
     final_call = api.calls[-1]
-    assert final_call["api"] == "update", "the final rewrites the live card, it never mints a message"
+    assert final_call["api"] == "patch", "the final rewrites the live card, it never mints a message"
     assert final_call["request"].message_id == live_id
+    assert getattr(final_call["request"].request_body, "msg_type", None) is None, \
+        "a card rewrite carries content only, never msg_type"
     for call in api.calls:
-        if call["api"] == "update":
-            assert call["request"].message_id == live_id, "every update targets the same message"
+        if call["api"] == "patch":
+            assert call["request"].message_id == live_id, "every rewrite targets the same message"
 
     final_card = json.loads(final_call["request"].request_body.content)
     assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
@@ -1111,6 +1137,54 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
     again, _ = await adapter.send_final_ledgered(event, "agent:main:feishu:dm:oc_1", FINAL_TEXT, {})
     assert again.success is True
     assert len(api.calls) == calls_before_final + 1
+
+
+@pytest.mark.asyncio
+async def test_live_card_rewrites_use_patch_not_put(monkeypatch, tmp_path):
+    """Regression (gateway.log 2026-12-25 23:18:52): the live card IS created and found,
+    but every in-place rewrite was rejected with ``[230001] invalid msg_type`` because it
+    went out as PUT ``im.v1.message.update`` — that endpoint rejects interactive cards.
+    One tool-using turn: every rewrite (intermediate refreshes AND the final) is a PATCH
+    whose body carries the card JSON only (never msg_type), all rewrites target the same
+    message id, exactly one card message is created, and the final payload is the final
+    markdown plus the collapsed 执行详情 panel."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _SlowToolAgent)
+    _tighten_live_card_cadence(monkeypatch)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+    live_id = result.get("_turn_final_card_live_id")
+    assert live_id, "the tool-using turn must mint its live card"
+    _event, send_result = await _deliver_final(adapter, result)
+    assert send_result.success is True
+
+    sent = _counts(api)
+    assert sent["create"] + sent["reply"] == 1, "exactly ONE card message is ever created"
+    assert sent["update"] == 0, "PUT im/v1/message.update never carries a card rewrite"
+    rewrites = [c for c in api.calls if c["api"] == "patch"]
+    assert len(rewrites) >= 2, "at least one intermediate refresh plus the final rewrite"
+
+    for call in rewrites:
+        request = call["request"]
+        assert request.message_id == live_id, "every rewrite targets the same live card"
+        body = request.request_body
+        assert getattr(body, "msg_type", None) is None, \
+            "a PATCH body is the card JSON only — a msg_type is the PUT shape the API rejects"
+        card = json.loads(body.content)
+        assert card["schema"] == "2.0"
+
+    final_card = json.loads(rewrites[-1]["request"].request_body.content)
+    assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
+    panel = final_card["body"]["elements"][1]
+    assert panel["tag"] == "collapsible_panel"
+    assert panel["expanded"] is False
+    assert "执行命令" in panel["elements"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -1166,7 +1240,7 @@ async def test_live_card_throttle_collapses_a_burst_into_at_most_one_update(monk
 
     sent = _counts(api)
     assert sent["create"] + sent["reply"] == 1, "exactly one card message"
-    assert sent["update"] <= 1, f"burst of 5 events in 1s must yield at most one update, got {sent['update']}"
+    assert sent["patch"] <= 1, f"burst of 5 events in 1s must yield at most one rewrite, got {sent['patch']}"
     assert result.get("_turn_final_card_live_id") == "om_new_1"
 
 
@@ -1220,7 +1294,7 @@ async def test_first_assistant_token_mints_the_live_card(monkeypatch, tmp_path):
 
     _, send_result = await _deliver_final(adapter, result)
     assert send_result.success is True
-    assert _counts(api)["update"] == 1
+    assert _counts(api)["patch"] == 1
     final_card = json.loads(api.calls[-1]["request"].request_body.content)
     assert final_card["body"]["elements"][0]["content"] == FINAL_TEXT
     assert len(final_card["body"]["elements"]) == 1, "no activity: no panel on the final either"
@@ -1244,7 +1318,8 @@ async def test_failed_live_card_create_falls_back_to_one_fresh_final(monkeypatch
 
     assert result.get("_turn_final_card_live_id") is None, "a failed create must not stamp a live id"
     sent = _counts(api)
-    assert sent["update"] == 0, "no in-place updates without a live card"
+    assert sent["patch"] == 0, "no in-place rewrites without a live card"
+    assert sent["update"] == 0
     assert sent["create"] + sent["reply"] == 1, "exactly the rejected create attempt"
 
     _, send_result = await _deliver_final(adapter, result)
@@ -1252,6 +1327,7 @@ async def test_failed_live_card_create_falls_back_to_one_fresh_final(monkeypatch
     assert send_result.success is True
     sent = _counts(api)
     assert sent["create"] + sent["reply"] == 2, "one rejected create + ONE fresh final card"
+    assert sent["patch"] == 0
     assert sent["update"] == 0
     final = api.calls[-1]["request"]
     assert final.request_body.msg_type == "interactive"
@@ -1270,7 +1346,7 @@ async def test_rejected_final_update_sends_one_fresh_final(monkeypatch):
     result, _ = await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
 
     assert result.success is True
-    assert [c["api"] for c in api.calls] == ["update", "create"], "one update attempt + one fresh send"
+    assert [c["api"] for c in api.calls] == ["patch", "create"], "one rewrite attempt + one fresh send"
     assert api.calls[0]["request"].message_id == "om_live_9"
     assert api.calls[1]["request"].request_body.msg_type == "interactive"
     assert json.loads(api.calls[1]["request"].request_body.content)["body"]["elements"][0]["content"] == FINAL_TEXT
@@ -1288,7 +1364,7 @@ async def test_ambiguous_final_update_never_double_sends(monkeypatch):
     result, _ = await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
 
     assert result.success is False
-    assert [c["api"] for c in api.calls] == ["update"], "exactly one update attempt, nothing else"
+    assert [c["api"] for c in api.calls] == ["patch"], "exactly one rewrite attempt, nothing else"
 
 
 @pytest.mark.asyncio
@@ -1303,7 +1379,7 @@ async def test_final_leaving_the_card_lane_closes_the_live_card(monkeypatch):
     result, _ = await adapter.send_final_ledgered(event, "k", "长" * 6001, {})
 
     assert result.success is True
-    assert [c["api"] for c in api.calls] == ["update", "create"]
+    assert [c["api"] for c in api.calls] == ["patch", "create"]
     closing = json.loads(api.calls[0]["request"].request_body.content)
     content = closing["body"]["elements"][0]["content"]
     assert "已结束" in content and "正在处理" not in content
@@ -1311,7 +1387,7 @@ async def test_final_leaving_the_card_lane_closes_the_live_card(monkeypatch):
 
     # The card is closed exactly once: a repeated final send never rewrites it again.
     await adapter.send_final_ledgered(event, "k", "长" * 6001, {})
-    assert _counts(api)["update"] == 1
+    assert _counts(api)["patch"] == 1
 
 
 def test_build_progress_card_shape():

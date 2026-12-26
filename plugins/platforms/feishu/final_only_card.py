@@ -191,7 +191,8 @@ class FeishuFinalCardMixin:
     this module): ``create_live_progress_card`` / ``update_live_progress_card`` build and
     deliver the SAFE intermediate layout; ``update_card_content`` rewrites an interactive
     message in place — the same mechanism the final uses to turn the live card into the
-    answer (``im.v1.message.update`` with ``msg_type=interactive``).
+    answer (``im.v1.message.patch`` with the card JSON; PUT ``update`` rejects interactive
+    messages with ``[230001] invalid msg_type``, so card rewrites never carry a msg_type).
     """
 
     # ── live-card seams (called by gateway/run_turn_final_card.py) ──
@@ -219,16 +220,20 @@ class FeishuFinalCardMixin:
         return await self.update_card_content(message_id, build_progress_card(activity, closing=closing))
 
     async def update_card_content(self, message_id: str, card: dict) -> SendResult:
-        """``im.v1.message.update`` with ``msg_type=interactive``: rewrite a card message
-        in place. A transport exception is AMBIGUOUS (the update may have landed) and
-        propagates — every caller owns its policy (the final lane fails the delivery for
-        the ledger instead of risking a duplicate card; intermediate refreshes retry)."""
+        """``im.v1.message.patch`` (PATCH im/v1/messages/:message_id, body is the card JSON
+        only): rewrite a card message in place. Never PUT ``update`` — that lane rejects
+        ``msg_type=interactive`` with ``[230001] invalid msg_type`` — so no msg_type is
+        sent on a card rewrite. A transport exception is AMBIGUOUS (the update may have
+        landed) and propagates — every caller owns its policy (the final lane fails the
+        delivery for the ledger instead of risking a duplicate card; intermediate
+        refreshes retry)."""
         if not self._client:
             return SendResult(success=False, error="Not connected")
-        body = self._build_update_message_body(
-            msg_type="interactive", content=json.dumps(card, ensure_ascii=False))
-        request = self._build_update_message_request(message_id=message_id, request_body=body)
-        response = await self._run_blocking(self._client.im.v1.message.update, request)
+        from plugins.platforms.feishu import adapter as facade
+
+        body = facade._sdk_build(facade.PatchMessageRequestBody, content=json.dumps(card, ensure_ascii=False))
+        request = facade._sdk_build(facade.PatchMessageRequest, message_id=message_id, request_body=body)
+        response = await self._run_blocking(self._client.im.v1.message.patch, request)
         result = self._finalize_send_result(response, "card update failed")
         if result.success:
             result.message_id = message_id
