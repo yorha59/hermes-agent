@@ -15,9 +15,13 @@ finalized by the adapter's final send (plugins/platforms/feishu/final_only_card.
 
 The snapshot is category-level and name-level by construction: raw tool names, arguments,
 outputs, commands, reasoning and interim prose are never recorded — only category counts,
-and labels mapped from tool names through a static table — so nothing downstream can leak
-them. Per-turn isolation: the recorder and the live-card controller live on the
-``TurnContext``; no chat- or session-scoped state is shared between turns.
+labels mapped from tool names through a static table, and (v3.4) the single-line command/
+operation details produced by the dedicated gate in run_turn_final_card_detail.py
+(whitelisted tools only; redacted, blind-spot-masked, markdown-neutralized, bounded; text
+that still looks credential-shaped is dropped entirely). Tool OUTPUTS are never read, so
+nothing downstream can leak them. Per-turn isolation: the recorder and the live-card
+controller live on the ``TurnContext``; no chat- or session-scoped state is shared between
+turns.
 """
 
 from __future__ import annotations
@@ -102,25 +106,40 @@ class TurnFinalCardRecorder:
     ``note_tool_started`` fires on the agent's worker thread, the snapshot is taken on the
     executor thread after ``run_conversation`` returns — the lock keeps the counts coherent.
     Besides the category counts it keeps a bounded "recent" list of safe labels and tracks
-    which tool names are still running (started, not yet finished): the live card's 正在执行
-    section renders those, still name-level only — never args, previews or outputs.
+    every OPEN tool call as its own record (name + gated command detail): the live card's
+    正在执行 section renders the running details — the real command, never the output —
+    falling back to the name-level labels for tools whose arguments are not whitelisted.
+    ``note_tool_finished`` pops the EARLIEST open call of that name (same-name calls can run
+    in parallel), records its detail as ``last_detail`` (something to show between steps)
+    and appends it to the bounded ``done_details`` the final card's collapsed panel lists.
     """
 
     # Recent-activity labels kept (newest last); the snapshot exposes the last 3.
     _RECENT_MAX = 5
     _RECENT_SNAPSHOT_MAX = 3
     _RUNNING_SNAPSHOT_MAX = 3
+    # Command details: gate-capped at 160 chars; the recorder re-clips defensively.
+    _RUNNING_DETAIL_SNAPSHOT_MAX = 3
+    _DONE_DETAIL_MAX = 8
+    _DETAIL_MAX_CHARS = 160
 
-    __slots__ = ("_categories", "_lock", "_recent", "_running", "_started")
+    __slots__ = ("_categories", "_done_details", "_last_detail", "_lock", "_recent", "_running",
+                 "_seq", "_started")
 
     def __init__(self) -> None:
         self._categories: dict[str, int] = {}
         self._recent: list[str] = []
-        self._running: dict[str, int] = {}  # tool name -> open calls (insertion order: first start)
+        self._running: list[tuple[int, str, str]] = []  # (seq, name, detail), insertion order
         self._lock = threading.Lock()
         self._started = time.monotonic()
+        self._seq = 0
+        self._last_detail = ""
+        self._done_details: list[str] = []  # newest last, bounded by _DONE_DETAIL_MAX
 
-    def note_tool_started(self, tool_name: Any) -> None:
+    def note_tool_started(self, tool_name: Any, detail: str = "") -> None:
+        """Tally a tool call. ``detail`` is the call's gated single-line command text ("" =
+        this call's arguments are not displayable); it is stored per call so parallel
+        same-name calls each carry their own command."""
         category = classify_tool_name(tool_name)
         label = safe_tool_label(tool_name)
         name = str(tool_name or "")
@@ -130,33 +149,49 @@ class TurnFinalCardRecorder:
                     category = "other"
                 self._categories[category] = self._categories.get(category, 0) + 1
             if label:
-                self._running[name] = self._running.get(name, 0) + 1
+                self._seq += 1
+                self._running.append((self._seq, name, str(detail or "")[: self._DETAIL_MAX_CHARS]))
                 self._recent.append(label)
                 del self._recent[:-self._RECENT_MAX]  # bounded, newest last
 
     def note_tool_finished(self, tool_name: Any) -> None:
-        """A tool call returned (or failed): its name leaves the running set once every open
-        call of it has. A finish without a matching start is a no-op, never negative."""
+        """A tool call returned (or failed): the EARLIEST open call of that name leaves the
+        running set (FIFO — the agent fires lifecycle events in start order), and its detail
+        becomes ``last_detail`` plus the newest ``done_details`` entry. A finish without a
+        matching start is a no-op, never negative."""
         name = str(tool_name or "")
         with self._lock:
-            open_calls = self._running.get(name, 0)
-            if open_calls <= 1:
-                self._running.pop(name, None)
-            else:
-                self._running[name] = open_calls - 1
+            index = next((i for i, (_seq, running_name, _detail) in enumerate(self._running)
+                          if running_name == name), None)
+            if index is None:
+                return
+            _seq, _name, detail = self._running.pop(index)
+            if detail:
+                self._last_detail = detail
+                self._done_details.append(detail)
+                del self._done_details[:-self._DONE_DETAIL_MAX]
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             categories = dict(self._categories)
             recent = list(self._recent[-self._RECENT_SNAPSHOT_MAX:])
             seen, running = set(), []
-            for name in self._running:
+            for _seq, name, _detail in self._running:
                 label = safe_tool_label(name)
                 if label and label not in seen:
                     seen.add(label)
                     running.append(label)
+            detail_seen, running_details = set(), []
+            for _seq, _name, detail in self._running:
+                if detail and detail not in detail_seen:
+                    detail_seen.add(detail)
+                    running_details.append(detail[: self._DETAIL_MAX_CHARS])
+            done_details = [item[: self._DETAIL_MAX_CHARS] for item in self._done_details]
         return {"categories": categories, "elapsed_seconds": max(0.0, time.monotonic() - self._started),
-                "running": running[: self._RUNNING_SNAPSHOT_MAX], "recent": recent}
+                "running": running[: self._RUNNING_SNAPSHOT_MAX], "recent": recent,
+                "running_details": running_details[: self._RUNNING_DETAIL_SNAPSHOT_MAX],
+                "last_detail": self._last_detail[: self._DETAIL_MAX_CHARS],
+                "done_details": done_details}
 
 
 def final_only_card_active(source: Any) -> bool:
@@ -205,6 +240,9 @@ def quiet_display_for_final_only(disp: Any, source: Any) -> Any:
 def stamp_final_card_activity(response: Any, turn_ctx: Any) -> None:
     """Stamp the safe per-turn activity snapshot onto the turn result (private keys).
 
+    The snapshot carries category counts, elapsed seconds and the gate-produced command
+    details — never raw tool data.
+
     ``_handle_message_with_agent`` moves it onto the event before the adapter delivers the
     final; a queued/interrupted chain naturally carries the terminal turn's stamp (the
     recursive inner run stamps its own result). Also stops the turn's live-card updates
@@ -229,8 +267,9 @@ def attach_event_activity(event: Any, agent_result: Any) -> None:
     """Move the result's activity snapshot (and live-card id) onto the event the final
     send will read.
 
-    The snapshot only ever carries category counts and elapsed seconds; the adapter never
-    receives (and cannot leak) raw tool data.
+    The snapshot only ever carries category counts, elapsed seconds and the gated
+    single-line command details (never raw tool data, never outputs); the adapter never
+    receives (and cannot leak) anything else.
     """
     if not isinstance(agent_result, dict) or not hasattr(event, "source"):
         return
@@ -523,9 +562,12 @@ class TurnLiveCardController:
 
     @staticmethod
     def _fingerprint(snapshot: dict) -> Any:
-        """What the card renders, quantized: category items, the running/recent safe labels and
-        whole seconds of elapsed — so a tool starting or finishing (the running list changes)
-        refreshes the card as soon as the throttle window opens, never as an unchanged skip."""
+        """What the card renders, quantized: category items, the running/recent safe labels,
+        the running command details and last finished detail (a new command starting,
+        finishing or changing refreshes the card as soon as the throttle window opens,
+        never as an unchanged skip — the user wants to see the real command) and whole
+        seconds of elapsed. ``done_details`` render only on the FINAL card, so they stay
+        out of the live fingerprint."""
         def _labels(key):
             value = snapshot.get(key) if isinstance(snapshot, dict) else None
             return tuple(str(item) for item in value) if isinstance(value, list) else ()
@@ -534,7 +576,8 @@ class TurnLiveCardController:
             if isinstance(categories, dict) else ()
         elapsed = int(float(snapshot.get("elapsed_seconds") or 0.0)) \
             if isinstance(snapshot, dict) else 0
-        return (items, _labels("running"), _labels("recent"), elapsed)
+        return (items, _labels("running"), _labels("recent"), _labels("running_details"),
+                str(snapshot.get("last_detail") or "") if isinstance(snapshot, dict) else "", elapsed)
 
 
 def open_final_card_live(adapter: Any, turn_ctx: Any) -> Any:

@@ -202,11 +202,19 @@ class GatewayTurnProgressMixin:
         ctx = self._ctx
         # Feishu final-only card: tally SAFE tool categories for the final's folded panel. Runs
         # before every display gate — the recorder is what makes "no interim sends" still yield
-        # an activity summary — and reads the tool NAME only, never preview/args.
+        # an activity summary. Reads the tool NAME and (v3.4) the gated single-line command
+        # detail built from the tool's own argument (run_turn_final_card_detail.safe_command_detail);
+        # the PREVIEW — a tool-output artifact — is never the source, and no output ever is.
         recorder = getattr(ctx, "final_card_recorder", None)  # getattr: legacy ctx / test doubles lack the attr
         if recorder is not None and tool_name:
             if event_type == "tool.started":
-                recorder.note_tool_started(tool_name)
+                detail = ""
+                try:
+                    from gateway.run_turn_final_card_detail import safe_command_detail
+                    detail = safe_command_detail(tool_name, args)
+                except Exception:  # health: allow BLE001 -- presentation-only: a detail-gate failure degrades to no detail, never breaks the turn
+                    logger.debug("final-card command detail failed for %s", tool_name, exc_info=True)
+                recorder.note_tool_started(tool_name, detail)
             elif event_type == "tool.completed":
                 recorder.note_tool_finished(tool_name)
         # The live card's existence signal: a tallied tool or the assistant's first token

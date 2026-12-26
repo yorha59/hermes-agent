@@ -974,19 +974,26 @@ async def test_no_activity_no_panel(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_card_payload_carries_no_raw_tool_data(monkeypatch):
-    """Privacy: the serialized card contains no tool names, previews, args, commands or
-    interim prose — only category labels, counts and elapsed (the running/recent labels of
-    the live snapshot never ride the final card's panel)."""
+    """Privacy (v3.4 semantics): the card may show the GATED single-line command/query
+    details (that is the feature), but never a tool OUTPUT, an argument that never crossed
+    the gate (browser_type's typed text), a raw tool name, a credential shape or interim
+    prose — only category labels, counts, elapsed and the gated details."""
     monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
     adapter, api = _feishu_adapter()
 
-    activity = {**ACTIVITY, "running": ["执行命令", "搜索网页"], "recent": ["执行命令", "搜索网页", "读取网页"]}
+    activity = {**ACTIVITY, "running": ["执行命令", "搜索网页"], "recent": ["执行命令", "搜索网页", "读取网页"],
+                "running_details": [], "last_detail": "",
+                "done_details": ["git status --short", "飞书 审批 API 文档"]}
     event = _event(activity)
     await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
 
     payload = api.calls[0]["request"].request_body.content
-    for banned in ("web_search", "read_file", "terminal", "secret internal query",
-                   "/etc/passwd", "rm -rf", "让我先查一下", "reasoning"):
+    # The gated details ARE the feature: bounded single-line command/query text.
+    assert "git status --short" in payload
+    assert "飞书 审批 API 文档" in payload
+    # Never a tool output, an un-gated raw argument, a raw tool name or interim prose.
+    for banned in ("web_search", "read_file", "terminal", "OUTPUT: 0 files changed",
+                   "hunter2", "--password", "让我先查一下", "reasoning"):
         assert banned not in payload, f"raw data leaked into the card: {banned}"
     assert FINAL_TEXT in payload  # the answer itself is the body, of course
 
@@ -1296,8 +1303,9 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
 async def test_live_card_lists_what_is_running_between_the_category_counts(monkeypatch, tmp_path):
     """User request (2026-12-26): the live card shows WHAT is executing, at the safe name
     level. While the first tool runs the card lists its label under 正在执行 and the category
-    counts follow; once it finishes the section says — (nothing running between steps). The
-    labels come from the recorder's static table only — a raw tool name never appears."""
+    counts follow (compressed to one line under 已执行); once it finishes the section says —
+    (nothing running between steps). The labels come from the recorder's static table only —
+    a raw tool name never appears."""
     monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
     _install_fake_agent(monkeypatch, _GapAgent)
@@ -1316,21 +1324,94 @@ async def test_live_card_lists_what_is_running_between_the_category_counts(monke
     create_content = json.loads(api.calls[0]["request"].request_body.content)["body"]["elements"][0]["content"]
     create_lines = create_content.split("\n")
     assert create_lines[0].startswith("正在处理 · ")
-    assert create_lines[1] == "正在执行"
-    assert create_lines[2] == "- 执行命令", "the running tool's safe label"
+    assert create_lines[2] == "**正在执行**"
+    assert create_lines[3] == "- 执行命令", "the running tool's safe label"
     assert "- 执行命令 × 1" in create_lines, "the category counts follow the section"
 
     # After the tool finished (updates during the quiet 0.5 s): the honest — line.
     patches = [json.loads(c["request"].request_body.content)
                for c in api.calls if c["api"] == "patch" and c["request"].message_id == live_id]
     assert patches, "a refresh must land while the turn is between steps"
-    assert any("正在执行\n- —" in p["body"]["elements"][0]["content"] for p in patches), \
+    assert any("**正在执行**\n- —" in p["body"]["elements"][0]["content"] for p in patches), \
         "the between-steps state must say nothing is running"
 
     # Privacy: no raw tool name in ANY payload the card ever carried.
     for call in api.calls:
         payload = json.dumps(json.loads(call["request"].request_body.content), ensure_ascii=False)
         assert "terminal" not in payload
+
+
+class _RealCommandAgent:
+    """A tool turn carrying REAL arguments: the live card must show the gated single-line
+    command/query text — never build_tool_preview's folded preview, never any tool output."""
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.interim_assistant_callback = kwargs.get("interim_assistant_callback")
+        self.stream_delta_callback = kwargs.get("stream_delta_callback")
+
+    def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+        cb = self.tool_progress_callback
+        if cb:
+            cb("tool.started", "terminal", "git status --short && git log -1",
+               {"command": "git status --short && git log -1"})
+            time.sleep(0.25)  # health: allow HX013 -- the delay IS the behaviour under test: the live card must live long enough to mint and refresh
+            cb("tool.completed", "terminal", None, None)
+            cb("tool.started", "web_search", "飞书 审批 API 文档", {"query": "飞书 审批 API 文档"})
+            time.sleep(0.25)  # health: allow HX013 -- the delay IS the behaviour under test: the live card must live long enough to mint and refresh
+            cb("tool.completed", "web_search", None, None)
+            time.sleep(0.05)  # health: allow HX013 -- the delay IS the behaviour under test: the final rewrite follows the last refresh
+        if self.interim_assistant_callback:
+            self.interim_assistant_callback("让我先查一下……")
+        if self.stream_delta_callback:
+            self.stream_delta_callback("部分答案预览")
+        return {"final_response": FINAL_TEXT, "messages": [], "api_calls": 2, "completed": True}
+
+
+@pytest.mark.asyncio
+async def test_live_card_lists_real_commands(monkeypatch, tmp_path):
+    """v3.4 user request (2026-12-26): "我不是让你展示真实命令吗？你不需要展示命令的输出，
+    但是你还是要展示你执行的命令". The live card lists the REAL command and search query
+    (single-line, gated, redacted) while they run; NO tool output, stream text or interim
+    prose ever appears; the final card's collapsed 执行详情 panel keeps the executed
+    commands under the category counts."""
+    monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
+    _install_fake_agent(monkeypatch, _RealCommandAgent)
+    _tighten_live_card_cadence(monkeypatch)
+    monkeypatch.setattr(gateway.run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway.run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "***"})
+
+    adapter, api = _feishu_adapter()
+    runner = _make_runner(adapter)
+
+    result = await _run_turn(runner)
+    live_id = result.get("_turn_final_card_live_id")
+    assert live_id, "the tool-using turn must mint its live card"
+
+    calls_before_final = len(api.calls)
+    intermediate = [json.loads(c["request"].request_body.content)
+                    for c in api.calls[:calls_before_final]]
+    assert intermediate, "the turn ran long enough to create and refresh its card"
+    all_payloads = "\n".join(json.dumps(card, ensure_ascii=False) for card in intermediate)
+    # The REAL command and the REAL query appear on the live card …
+    assert "git status --short" in all_payloads
+    assert "git log -1" in all_payloads
+    assert "飞书 审批 API 文档" in all_payloads
+    # … unfolded (never the "+ N command" preview fold), and never any tool OUTPUT,
+    # stream delta, interim prose or the final answer itself.
+    assert "+ 1 command" not in all_payloads
+    for banned in ("部分答案预览", "让我先查一下", FINAL_TEXT):
+        assert banned not in all_payloads, f"non-command text leaked onto the live card: {banned}"
+
+    _evt, send_result = await _deliver_final(adapter, result)
+    assert send_result.success is True
+    final_card = json.loads(api.calls[-1]["request"].request_body.content)
+    panel = final_card["body"]["elements"][1]
+    assert panel["tag"] == "collapsible_panel"
+    panel_md = panel["elements"][0]["content"]
+    assert "- `git status --short && git log -1`" in panel_md
+    assert "- `飞书 审批 API 文档`" in panel_md
 
 
 @pytest.mark.asyncio
@@ -1406,7 +1487,7 @@ async def test_live_card_intermediate_layout_is_safe_status_line_only(monkeypatc
     create_content = json.loads(api.calls[0]["request"].request_body.content)["body"]["elements"][0]["content"]
     create_lines = create_content.split("\n")
     assert create_lines[0].startswith("正在处理 · ")
-    assert "正在执行" in create_lines
+    assert "**正在执行**" in create_lines
     assert "- 执行命令" in create_lines, "the running tool's safe label must be listed"
 
     # Every payload the live card ever carried before the final rewrite: the create + the
@@ -1421,19 +1502,24 @@ async def test_live_card_intermediate_layout_is_safe_status_line_only(monkeypatc
                        "read_file", "terminal", "让我先查一下", "reasoning", "collapsible_panel",
                        "执行详情"):
             assert banned not in payload, f"raw data or final-only chrome leaked into the live card: {banned}"
-        # Line shape after the status: the optional 正在执行 header, its safe label bullets
-        # (or the between-steps —), then only category count lines.
-        in_section = False
+        # Line shape after the status: one 正在执行 header, its safe label bullets (or the
+        # between-steps —), then the 已执行 header with the single compressed count line.
+        seen_running_header = seen_done_header = False
         for line in content.split("\n")[1:]:
-            if line == "正在执行":
-                assert not in_section, "one running section per card"
-                in_section = True
+            if line == "":
                 continue
-            assert line.startswith("- "), f"only bullet lines after the status, got: {line!r}"
-            if in_section and "×" not in line:
-                continue  # a running label bullet: safe by the banned list above
-            in_section = False
-            assert "×" in line, f"only category count lines after the section, got: {line!r}"
+            if line == "**正在执行**":
+                assert not seen_running_header, "one running section per card"
+                seen_running_header = True
+            elif line == "**已执行**":
+                assert not seen_done_header, "one done section per card"
+                seen_done_header = True
+            else:
+                assert line.startswith("- "), f"only bullet lines after the status, got: {line!r}"
+                if seen_done_header:
+                    assert "×" in line, f"the done section holds the count line, got: {line!r}"
+                else:
+                    assert "×" not in line, f"running bullets hold labels/details, got: {line!r}"
 
 
 @pytest.mark.asyncio
@@ -1668,9 +1754,7 @@ def test_build_progress_card_shape():
     assert card["config"]["summary"]["content"] == "正在处理"
     content = card["body"]["elements"][0]["content"]
     assert content.split("\n")[0] == "正在处理 · 1 分 3 秒"
-    assert "- 执行命令 × 2" in content
-    assert "- 检索浏览 × 1" in content
-    assert "- 读写文件 × 1" in content
+    assert "- 执行命令 × 2 · 检索浏览 × 1 · 读写文件 × 1" in content
     assert "正在执行" not in content, "a snapshot without tool labels renders no running section"
     assert "collapsible_panel" not in json.dumps(card)  # the panel is final-only
     assert "background_style" not in json.dumps(card)
@@ -1688,18 +1772,18 @@ def test_build_progress_card_shape():
     assert "其他操作 × 3" in odd["body"]["elements"][0]["content"]
     assert "martian_tool" not in json.dumps(odd, ensure_ascii=False)
 
-    # The 正在执行 section: running labels as bullets between the status line and the
+    # The 正在执行 section: safe running labels as bullets between the status line and the
     # counts; between steps the honest — line; a closing card omits the section; a turn
     # with no tool activity yet renders none (bare status line, as above).
     running = build_progress_card({"categories": {"terminal": 1, "web": 1}, "elapsed_seconds": 3.0,
                                    "running": ["执行命令", "搜索网页"], "recent": ["执行命令", "搜索网页"]})
     running_lines = running["body"]["elements"][0]["content"].split("\n")
-    assert running_lines == ["正在处理 · 3 秒", "正在执行", "- 执行命令", "- 搜索网页",
-                             "- 执行命令 × 1", "- 检索浏览 × 1"]
+    assert running_lines == ["正在处理 · 3 秒", "", "**正在执行**", "- 执行命令", "- 搜索网页",
+                             "", "**已执行**", "- 执行命令 × 1 · 检索浏览 × 1"]
 
     idle = build_progress_card({"categories": {"terminal": 2}, "elapsed_seconds": 4.0,
                                "running": [], "recent": ["执行命令"]})
-    assert "正在执行\n- —" in idle["body"]["elements"][0]["content"]
+    assert "**正在执行**\n- —" in idle["body"]["elements"][0]["content"]
 
     over = build_progress_card({"categories": {}, "elapsed_seconds": 1.0, "running": [], "recent": []})
     assert over["body"]["elements"][0]["content"] == "正在处理 · 1 秒", \

@@ -4,19 +4,24 @@ Activated per deployment by ``FEISHU_FINAL_ONLY_CARD`` (default off). The gatewa
 the chat free of every other interim surface (gateway/run_turn_final_card.py owns the
 quieting and the turn's live-card controller); this module owns the delivery shape:
 
-* While the agent works, the single card IS the live surface: a safe progress layout
-  (a status line ``正在处理 · Ns``, a 正在执行 section listing the currently-running
-  tools' safe labels — or — between steps — and the recorder's category counts), created
-  early and updated in place, throttled gateway-side.
+* While the agent works, the single card IS the live surface: a status line
+  ``正在处理 · Ns``, a 正在执行 section listing the REAL command/operation text of the
+  currently-running calls (single-line, gate-produced, bounded — from the recorder's
+  running_details; the safe name-level label between steps and for tools whose arguments
+  are not whitelisted), and the recorder's category counts compressed to one 已执行
+  line. The card is created early and updated in place, throttled gateway-side. Tool
+  OUTPUTS never appear on it — the details are argument-derived by construction.
 * When the turn ends, the SAME message is rewritten as the final form: the final
   markdown as the only visible body, then an optional default-collapsed ``执行详情``
-  panel holding bounded category-level Chinese action summaries and the elapsed time
+  panel holding bounded category-level Chinese action summaries, the most recent
+  executed commands (gate-produced single lines, newest last) and the elapsed time
   (elapsed lives inside the panel only). A turn whose final leaves the card lane (oversize
   text, a refused update) sends the final fresh exactly once and closes the live card.
 
-Every layout is category-level by construction: raw tool names, arguments, outputs,
-commands, reasoning and interim prose are never rendered — the card content is built
-exclusively from the gateway's category counts. The notification preview
+Every layout is safe by construction: raw tool names, arguments, outputs, commands that
+never crossed the gateway's gate, reasoning and interim prose are never rendered — the
+card content is built exclusively from the recorder's snapshot (category counts, static
+labels, and the gated command details). The notification preview
 (``config.summary.content``) is a bounded single line of the final answer only, never
 panel details. The panel is omitted entirely when the turn's original settings never
 permitted tool progress (tool_progress off/log, webhook, bot peer, scheduled or muted
@@ -84,8 +89,10 @@ def format_elapsed_seconds(seconds: Any) -> str:
 
 
 def _activity_lines(activity: Optional[dict]) -> list[str]:
-    """Safe panel lines: one per category (label × count), elapsed last. Bounded by the
-    recorder's category cap; labels come from the fixed table, never the raw tool data."""
+    """Safe panel lines: one per category (label × count), then the most recent EXECUTED
+    commands (gate-produced single lines, newest last, bounded), elapsed last. Bounded by
+    the recorder's category cap and detail cap; labels come from the fixed table and the
+    details from the gateway's gate — never raw tool data or outputs."""
     categories = activity.get("categories") if isinstance(activity, dict) else None
     if not isinstance(categories, dict) or not categories:
         return []
@@ -97,6 +104,8 @@ def _activity_lines(activity: Optional[dict]) -> list[str]:
         except (TypeError, ValueError):
             continue
         lines.append(f"- {label} × {amount}")
+    lines.extend(f"- `{detail}`" for detail in
+                 _detail_lines(activity.get("done_details"), _MAX_DONE_DETAILS))
     lines.append(f"- {format_elapsed_seconds(activity.get('elapsed_seconds') if isinstance(activity, dict) else 0)}")
     return lines
 
@@ -104,7 +113,14 @@ def _activity_lines(activity: Optional[dict]) -> list[str]:
 _PROGRESS_STATUS_ZH = "正在处理"
 _CLOSED_STATUS_ZH = "已结束"
 _RUNNING_SECTION_TITLE_ZH = "正在执行"
+_DONE_SECTION_TITLE_ZH = "已执行"
 _NOTHING_RUNNING_ZH = "—"
+_LAST_DETAIL_PREFIX_ZH = "上一条："
+# The gateway gate caps detail lines at 160 chars; the renderer re-clips defensively —
+# the snapshot crosses a module boundary and must never break the card budget.
+_MAX_DETAIL_CHARS = 160
+_MAX_RUNNING_DETAILS = 3
+_MAX_DONE_DETAILS = 8
 
 
 def compact_elapsed_seconds(seconds: Any) -> str:
@@ -117,56 +133,83 @@ def compact_elapsed_seconds(seconds: Any) -> str:
     return f"{secs // 3600} 小时 {(secs % 3600) // 60} 分"
 
 
-def _progress_category_lines(activity: Optional[dict]) -> list[str]:
-    """Safe live lines: one per category (label × count). Same labels/table as the final
-    panel; bounded by the recorder's category cap."""
-    categories = activity.get("categories") if isinstance(activity, dict) else None
-    if not isinstance(categories, dict):
+def _detail_lines(value: Any, limit: int) -> list[str]:
+    """The snapshot's detail strings, bounded: non-empty, str, ≤160 chars, at most ``limit``."""
+    if not isinstance(value, list):
         return []
-    lines = []
+    lines = [str(item)[:_MAX_DETAIL_CHARS] for item in value if str(item or "")]
+    return lines[:limit]
+
+
+def _progress_category_summary_line(activity: Optional[dict]) -> Optional[str]:
+    """The 已执行 line: every category as ``label × n`` joined with ``·`` — one line instead
+    of one per category, to keep the card short. Same labels/table as the final panel;
+    bounded by the recorder's category cap."""
+    categories = activity.get("categories") if isinstance(activity, dict) else None
+    if not isinstance(categories, dict) or not categories:
+        return None
+    parts = []
     for key, count in categories.items():
         label = _CATEGORY_LABELS_ZH.get(str(key), _FALLBACK_LABEL_ZH)
         try:
             amount = int(count)
         except (TypeError, ValueError):
             continue
-        lines.append(f"- {label} × {amount}")
-    return lines
+        parts.append(f"{label} × {amount}")
+    return " · ".join(parts) if parts else None
 
 
 def _running_section_lines(activity: Optional[dict], *, closing: bool) -> list[str]:
-    """The 正在执行 section: what the turn is executing RIGHT NOW, as safe labels. Between
-    steps nothing is running and the section says so with a bare — line; a turn with no tool
-    activity yet (or ever) renders no section, and a closing card omits it (its turn is over).
-    Labels come from the recorder's static table — never a raw tool name."""
+    """The 正在执行 section: what the turn is executing RIGHT NOW, as the REAL single-line
+    command/operation text (the recorder's ``running_details`` — gate-produced, so never an
+    output, never an un-gated argument), one markdown bullet per running call. Tools whose
+    arguments are not whitelisted fall back to their safe name-level label; between steps
+    the last finished command keeps the section informative; with tools running none of
+    which yield details and none finished, the honest — line. A turn with no tool activity
+    yet (or ever) renders no section, and a closing card omits it (its turn is over)."""
     if closing or not isinstance(activity, dict):
         return []
+    running_details = _detail_lines(activity.get("running_details"), _MAX_RUNNING_DETAILS)
     running = activity.get("running")
-    recent = activity.get("recent")
     labels = [str(label) for label in running if str(label)] if isinstance(running, list) else []
-    if not labels and not (isinstance(recent, list) and any(recent)):
+    last_detail = str(activity.get("last_detail") or "")[:_MAX_DETAIL_CHARS]
+    recent = activity.get("recent")
+    if not (running_details or labels or last_detail
+            or (isinstance(recent, list) and any(recent))):
         return []  # no tool ever started this turn: the bare status line, as before
-    if not labels:
-        return [_RUNNING_SECTION_TITLE_ZH, f"- {_NOTHING_RUNNING_ZH}"]
-    return [_RUNNING_SECTION_TITLE_ZH, *(f"- {label}" for label in labels)]
+    lines = [f"**{_RUNNING_SECTION_TITLE_ZH}**"]
+    if running_details:
+        lines.extend(f"- `{detail}`" for detail in running_details)
+    elif labels:
+        lines.extend(f"- {label}" for label in labels)
+    elif last_detail:
+        lines.append(f"- {_LAST_DETAIL_PREFIX_ZH}`{last_detail}`")
+    else:
+        lines.append(f"- {_NOTHING_RUNNING_ZH}")
+    return lines
 
 
 def build_progress_card(activity: Optional[dict], *, closing: bool = False) -> dict:
     """The SAFE intermediate layout the live card shows while the turn runs (or, with
     ``closing=True``, its terminal state when the final is delivered outside the card):
-    a status line (``正在处理 · Ns`` / ``已结束 · Ns``), the 正在执行 section of safe running
-    labels, then the recorder's category counts. Same privacy rules as the final panel:
-    category labels, running labels, counts and elapsed only — never raw tool names, args,
-    commands, outputs, paths, reasoning or interim prose. A turn with no recorded activity
-    renders the bare status line."""
+    a status line (``正在处理 · Ns`` / ``已结束 · Ns``), the 正在执行 section listing the
+    REAL command/operation text of the running calls (single-line, gated, redacted,
+    markdown-neutralized, bounded — the user asked to see the executed command; a tool's
+    OUTPUT never appears), then the 已执行 line of compressed category counts. A turn with
+    no recorded activity renders the bare status line."""
     categories = activity.get("categories") if isinstance(activity, dict) else None
     if not isinstance(categories, dict):
         categories = {}
     elapsed = activity.get("elapsed_seconds") if isinstance(activity, dict) else 0
     status = _CLOSED_STATUS_ZH if closing else _PROGRESS_STATUS_ZH
     lines = [f"{status} · {compact_elapsed_seconds(elapsed)}"]
-    lines.extend(_running_section_lines(activity, closing=closing))
-    lines.extend(_progress_category_lines(activity))
+    running_lines = _running_section_lines(activity, closing=closing)
+    if running_lines:
+        lines.append("")
+        lines.extend(running_lines)
+    summary = _progress_category_summary_line(activity)
+    if summary:
+        lines.extend(["", f"**{_DONE_SECTION_TITLE_ZH}**", f"- {summary}"])
     return {
         "schema": CARD_SCHEMA_VERSION,
         "config": {"summary": {"content": status}},
