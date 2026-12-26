@@ -901,10 +901,9 @@ async def test_final_send_is_one_static_card_with_collapsed_details(monkeypatch)
     assert panel["header"]["title"] == {"tag": "plain_text", "content": "执行详情"}
 
     panel_md = panel["elements"][0]["content"]
-    assert "执行命令 × 2" in panel_md
-    assert "检索浏览 × 1" in panel_md
-    assert "读写文件 × 1" in panel_md
-    assert "用时" in panel_md
+    assert "- 用时" in panel_md
+    # No per-category counts (user request 2026-12-26): the panel is commands + elapsed.
+    assert "×" not in panel_md and "执行命令" not in panel_md
     # Elapsed lives inside the panel only — the visible body carries the answer alone.
     assert "用时" not in elements[0]["content"]
 
@@ -946,7 +945,8 @@ async def test_gateway_snapshot_flows_to_the_card_through_the_event(monkeypatch)
     card = _sent_card(api)
     panel = card["body"]["elements"][1]
     assert panel["tag"] == "collapsible_panel"
-    assert "执行命令 × 2" in panel["elements"][0]["content"]
+    assert "×" not in panel["elements"][0]["content"], "no category counts in the panel"
+    assert "- 用时" in panel["elements"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -1096,9 +1096,13 @@ def test_build_final_only_card_shape():
     assert "background_style" not in panel
     assert all(el["tag"] == "markdown" for el in panel["elements"])
 
-    # Unknown category keys render under the safe generic label, never raw.
+    # An unknown category key is never rendered raw — no counts are rendered at all, and
+    # the panel still opens (a tool ran) holding the elapsed line only.
     odd = build_final_only_card("ok", {"categories": {"martian_tool": 3}, "elapsed_seconds": 5})
-    assert "其他操作 × 3" in odd["body"]["elements"][1]["elements"][0]["content"]
+    assert odd is not None
+    odd_panel = odd["body"]["elements"][1]["elements"][0]["content"]
+    assert odd_panel == "- 用时 5 秒"
+    assert "martian_tool" not in json.dumps(odd, ensure_ascii=False)
 
     assert build_final_only_card("", ACTIVITY) is None
     assert build_final_only_card("x" * 6001, ACTIVITY) is None
@@ -1291,7 +1295,10 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
     assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
     panel = final_card["body"]["elements"][1]
     assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
-    assert "执行命令" in panel["elements"][0]["content"]
+    panel_md = panel["elements"][0]["content"]
+    assert panel_md.startswith("- ") and "\n- 用时" in panel_md or panel_md.startswith("- 用时"), \
+        f"panel = (recent commands +) elapsed, got: {panel_md!r}"
+    assert "×" not in panel_md, "no category counts"
 
     # Never twice: a repeated final send on the same event is a no-op, not a second card.
     again, _ = await adapter.send_final_ledgered(event, "agent:main:feishu:dm:oc_1", FINAL_TEXT, {})
@@ -1300,12 +1307,12 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_live_card_lists_what_is_running_between_the_category_counts(monkeypatch, tmp_path):
+async def test_live_card_lists_what_is_running_between_steps(monkeypatch, tmp_path):
     """User request (2026-12-26): the live card shows WHAT is executing, at the safe name
-    level. While the first tool runs the card lists its label under 正在执行 and the category
-    counts follow (compressed to one line under 已执行); once it finishes the section says —
-    (nothing running between steps). The labels come from the recorder's static table only —
-    a raw tool name never appears."""
+    level. While the first tool runs the card lists its label under 正在执行 and the section
+    is the whole card below the status (the category counts that used to follow were removed
+    on request); once it finishes the section says — (nothing running between steps). The
+    labels come from the recorder's static table only — a raw tool name never appears."""
     monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
     _install_fake_agent(monkeypatch, _GapAgent)
@@ -1320,13 +1327,15 @@ async def test_live_card_lists_what_is_running_between_the_category_counts(monke
     live_id = result.get("_turn_final_card_live_id")
     assert live_id, "the tool-using turn must mint its live card"
 
-    # While the tool runs (create, ~0.05 s into its 0.2 s): the running label, then the counts.
+    # While the tool runs (create, ~0.05 s into its 0.2 s): the running label — and nothing
+    # else below it (no 已执行 counts: user request 2026-12-26).
     create_content = json.loads(api.calls[0]["request"].request_body.content)["body"]["elements"][0]["content"]
     create_lines = create_content.split("\n")
     assert create_lines[0].startswith("正在处理 · ")
     assert create_lines[2] == "**正在执行**"
     assert create_lines[3] == "- 执行命令", "the running tool's safe label"
-    assert "- 执行命令 × 1" in create_lines, "the category counts follow the section"
+    assert create_lines[3:] == ["- 执行命令"], "the running section is the LAST section: no count line"
+    assert "×" not in create_content and "已执行" not in create_content
 
     # After the tool finished (updates during the quiet 0.5 s): the honest — line.
     patches = [json.loads(c["request"].request_body.content)
@@ -1459,7 +1468,7 @@ async def test_live_card_rewrites_use_patch_not_put(monkeypatch, tmp_path):
     panel = final_card["body"]["elements"][1]
     assert panel["tag"] == "collapsible_panel"
     assert panel["expanded"] is False
-    assert "执行命令" in panel["elements"][0]["content"]
+    assert "- 用时" in panel["elements"][0]["content"] and "×" not in panel["elements"][0]["content"]
 
 
 @pytest.mark.asyncio
@@ -1502,24 +1511,20 @@ async def test_live_card_intermediate_layout_is_safe_status_line_only(monkeypatc
                        "read_file", "terminal", "让我先查一下", "reasoning", "collapsible_panel",
                        "执行详情"):
             assert banned not in payload, f"raw data or final-only chrome leaked into the live card: {banned}"
-        # Line shape after the status: one 正在执行 header, its safe label bullets (or the
-        # between-steps —), then the 已执行 header with the single compressed count line.
-        seen_running_header = seen_done_header = False
+        # Line shape after the status: one 正在执行 header and its bullet lines — nothing
+        # else. The 已执行 count section is gone (user request 2026-12-26), so no count
+        # line may come back under any snapshot.
+        assert "已执行" not in content and "×" not in content, f"count section came back: {content!r}"
+        seen_running_header = False
         for line in content.split("\n")[1:]:
             if line == "":
                 continue
             if line == "**正在执行**":
                 assert not seen_running_header, "one running section per card"
                 seen_running_header = True
-            elif line == "**已执行**":
-                assert not seen_done_header, "one done section per card"
-                seen_done_header = True
             else:
+                assert seen_running_header, f"bullet before the running header, got: {line!r}"
                 assert line.startswith("- "), f"only bullet lines after the status, got: {line!r}"
-                if seen_done_header:
-                    assert "×" in line, f"the done section holds the count line, got: {line!r}"
-                else:
-                    assert "×" not in line, f"running bullets hold labels/details, got: {line!r}"
 
 
 @pytest.mark.asyncio
@@ -1754,32 +1759,34 @@ def test_build_progress_card_shape():
     assert card["config"]["summary"]["content"] == "正在处理"
     content = card["body"]["elements"][0]["content"]
     assert content.split("\n")[0] == "正在处理 · 1 分 3 秒"
-    assert "- 执行命令 × 2 · 检索浏览 × 1 · 读写文件 × 1" in content
+    assert content == "正在处理 · 1 分 3 秒", "a snapshot without tool labels renders the bare status line: no counts"
+    assert "×" not in content and "已执行" not in content, "no per-category counts (user request 2026-12-26)"
     assert "正在执行" not in content, "a snapshot without tool labels renders no running section"
     assert "collapsible_panel" not in json.dumps(card)  # the panel is final-only
     assert "background_style" not in json.dumps(card)
 
     closed = build_progress_card(ACTIVITY, closing=True)
     assert closed["config"]["summary"]["content"] == "已结束"
-    assert closed["body"]["elements"][0]["content"].startswith("已结束 · ")
+    assert closed["body"]["elements"][0]["content"] == "已结束 · 1 分 3 秒", \
+        "a closed card is its status line alone: no running section, no counts"
 
     # No activity: the bare status line (assistant token before any tool).
     bare = build_progress_card(None)
     assert bare["body"]["elements"][0]["content"] == "正在处理 · 0 秒"
 
-    # Unknown categories render under the safe generic label, never raw.
+    # Unknown category keys are never rendered — raw or under a label.
     odd = build_progress_card({"categories": {"martian_tool": 3}, "elapsed_seconds": 5})
-    assert "其他操作 × 3" in odd["body"]["elements"][0]["content"]
+    assert odd["body"]["elements"][0]["content"] == "正在处理 · 5 秒"
     assert "martian_tool" not in json.dumps(odd, ensure_ascii=False)
 
-    # The 正在执行 section: safe running labels as bullets between the status line and the
-    # counts; between steps the honest — line; a closing card omits the section; a turn
-    # with no tool activity yet renders none (bare status line, as above).
+    # The 正在执行 section: safe running labels as bullets after the status line — and the
+    # section is the whole remainder (no counts after it); between steps the honest — line;
+    # a closing card omits the section; a turn with no tool activity yet renders none (bare
+    # status line, as above).
     running = build_progress_card({"categories": {"terminal": 1, "web": 1}, "elapsed_seconds": 3.0,
                                    "running": ["执行命令", "搜索网页"], "recent": ["执行命令", "搜索网页"]})
     running_lines = running["body"]["elements"][0]["content"].split("\n")
-    assert running_lines == ["正在处理 · 3 秒", "", "**正在执行**", "- 执行命令", "- 搜索网页",
-                             "", "**已执行**", "- 执行命令 × 1 · 检索浏览 × 1"]
+    assert running_lines == ["正在处理 · 3 秒", "", "**正在执行**", "- 执行命令", "- 搜索网页"]
 
     idle = build_progress_card({"categories": {"terminal": 2}, "elapsed_seconds": 4.0,
                                "running": [], "recent": ["执行命令"]})
@@ -1793,7 +1800,7 @@ def test_build_progress_card_shape():
                                    "running": ["执行命令"], "recent": ["执行命令"]}, closing=True)
     closing_content = closing["body"]["elements"][0]["content"]
     assert "正在执行" not in closing_content, "the turn is over: no running section on a closed card"
-    assert "- 执行命令 × 1" in closing_content
+    assert closing_content == "已结束 · 9 秒", "a closed card is its status line alone"
 
 
 def test_open_final_card_live_is_inert_without_live_card_seams(monkeypatch, tmp_path):
@@ -2192,7 +2199,8 @@ async def test_queued_chain_first_turn_rewrites_its_own_card(monkeypatch, tmp_pa
     assert first_final_card["body"]["elements"][0]["content"] == FINAL_TEXT
     panels = [el for el in first_final_card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
     assert panels, "the first turn's final card keeps its 执行详情 panel"
-    assert "执行命令" in panels[0]["elements"][0]["content"]
+    assert "- 用时" in panels[0]["elements"][0]["content"], "panel = recent commands + elapsed"
+    assert "×" not in panels[0]["elements"][0]["content"], "no category counts"
     for call in first_finals:
         content = json.loads(call["request"].request_body.content)["body"]["elements"][0]["content"]
         assert "已结束" not in content, "the first turn's card is REWRITTEN, never closed"

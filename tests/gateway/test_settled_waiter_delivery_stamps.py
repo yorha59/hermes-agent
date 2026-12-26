@@ -349,7 +349,13 @@ async def test_authority_idle_turn_end_to_end_one_card(tmp_path, monkeypatch):
     assert final_card["body"]["elements"][0]["content"] == _FINAL
     panels = [el for el in final_card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
     assert panels and panels[0]["expanded"] is False, "the final card folds its 执行详情 panel"
-    assert "执行命令" in panels[0]["elements"][0]["content"]
+    # This double fires the callback with EMPTY args (its 3rd positional is the preview slot,
+    # which the gate never reads) — so the turn yields no command line and the panel is the
+    # elapsed line alone. The preview text "rm -rf /" must NOT have become a command line.
+    panel_md = panels[0]["elements"][0]["content"]
+    assert panel_md.startswith("- 用时"), f"no args -> no command line; elapsed only, got: {panel_md!r}"
+    assert "\n" not in panel_md and "rm -rf" not in panel_md and "×" not in panel_md, \
+        "the preview slot never becomes a command line"
     assert not getattr(authority, "delivery_stamps", None), \
         "settle's unified exit leaves no stamp record behind"
     # R5: the delivery lifecycle cleared O's one-shot stamps (a reused object is clean).
@@ -393,8 +399,11 @@ async def test_authority_busy_queue_turn_end_to_end_one_card(tmp_path, monkeypat
     final_card = _json.loads(patches2[-1]["request"].request_body.content)
     assert final_card["body"]["elements"][0]["content"] == _FINAL
     panels = [el for el in final_card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
-    assert panels, "turn 2's final card keeps the 执行详情 panel"
-    assert "执行命令" in panels[0]["elements"][0]["content"]
+    assert panels, "turn 2's final card keeps its 执行详情 panel"
+    turn2_panel = panels[0]["elements"][0]["content"]
+    assert turn2_panel.startswith("- 用时") and "\n" not in turn2_panel, \
+        f"no args -> no command line; elapsed only, got: {turn2_panel!r}"
+    assert "rm -rf" not in turn2_panel and "×" not in turn2_panel
     # No plain re-send and no PUT lane for either turn.
     assert sent["update"] == 0
     assert not getattr(authority, "delivery_stamps", None)

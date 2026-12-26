@@ -444,8 +444,10 @@ def test_build_progress_card_lists_real_commands():
     assert "**正在执行**" in lines
     assert "- `git status --short`" in lines
     assert "- `curl -s https://open.feishu.cn/x`" in lines
-    assert "**已执行**" in lines
-    assert "- 执行命令 × 2 · 检索浏览 × 1" in lines, "category counts compress to one line"
+    assert "**已执行**" not in lines and not any("×" in line for line in lines), \
+        "no category counts on the live card (user request 2026-12-26)"
+    assert lines == ["正在处理 · 1 分 3 秒", "", "**正在执行**",
+                     "- `git status --short`", "- `curl -s https://open.feishu.cn/x`"]
 
 
 def test_build_progress_card_between_steps_shows_the_last_detail():
@@ -476,12 +478,10 @@ def test_build_final_only_card_panel_lists_recent_commands():
     card = build_final_only_card("最终答复", activity)
     panel_md = card["body"]["elements"][1]["elements"][0]["content"]
     panel_lines = panel_md.split("\n")
-    assert "- 执行命令 × 2" in panel_lines
-    assert "- 检索浏览 × 1" in panel_lines
+    assert not any("×" in line for line in panel_lines), "no category counts in the panel"
     assert "- `git status --short`" in panel_lines
     assert "- `飞书 审批 API 文档`" in panel_lines
     assert panel_lines[-1].startswith("- 用时")
     commands = [i for i, line in enumerate(panel_lines) if line.startswith("- `")]
-    counts = [i for i, line in enumerate(panel_lines) if "×" in line]
-    assert commands and counts and max(counts) < min(commands) < len(panel_lines) - 1, \
-        "command lines sit below the counts and above the elapsed line"
+    assert commands and min(commands) == 0 and max(commands) < len(panel_lines) - 1, \
+        "command lines open the panel, the elapsed line closes it"
