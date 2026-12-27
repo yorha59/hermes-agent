@@ -13,20 +13,17 @@ quieting and the turn's live-card controller); this module owns the delivery sha
   and updated in place, throttled gateway-side. Tool OUTPUTS never appear on it — the
   details are argument-derived by construction.
 * When the turn ends, the SAME message is rewritten as the final form: the final
-  markdown as the only visible body, then an optional default-collapsed ``执行详情``
-  panel holding the most recent executed commands (gate-produced single lines, newest
-  last) and the elapsed time (elapsed lives inside the panel only). A turn whose final
-  leaves the card lane (oversize text, a refused update) sends the final fresh exactly
-  once and closes the live card.
+  markdown alone. The collapsed ``执行详情`` panel (recent commands + elapsed) was
+  removed on request (2026-12-27) — the commands are visible on the live card while
+  they run, and the finished card carries only the answer. A turn whose final leaves
+  the card lane (oversize text, a refused update) sends the final fresh exactly once
+  and closes the live card.
 
 Every layout is safe by construction: raw tool names, arguments, outputs, commands that
 never crossed the gateway's gate, reasoning and interim prose are never rendered — the
-card content is built exclusively from the recorder's snapshot (category counts, static
-labels, and the gated command details). The notification preview
-(``config.summary.content``) is a bounded single line of the final answer only, never
-panel details. The panel is omitted entirely when the turn's original settings never
-permitted tool progress (tool_progress off/log, webhook, bot peer, scheduled or muted
-turn: no recorder, nothing to fold).
+card content is built exclusively from the recorder's snapshot (static status labels and
+the gated command details). The notification preview (``config.summary.content``) is a
+bounded single line of the final answer only.
 
 Fail-safe: a rejected or oversized card falls back to the original plain final exactly
 once (no double send); an ambiguous send outcome (network/timeout — the card may have
@@ -47,7 +44,6 @@ from gateway.platforms.base import SendResult
 logger = logging.getLogger(__name__)
 
 CARD_SCHEMA_VERSION = "2.0"
-_PANEL_TITLE = "执行详情"
 # One card body must stay well inside Feishu's card size limit; longer finals go through the
 # plain chunking path, which already handles splitting.
 _MAX_FINAL_TEXT_CHARS = 6000
@@ -56,8 +52,7 @@ _MAX_FINAL_TEXT_CHARS = 6000
 # builds return None — the same plain-chunking lane as the character cap.
 _MAX_FINAL_CARD_BYTES = 24_000
 # Feishu renders ``config.summary.content`` as the push/notification preview. It carries a
-# bounded single line of the FINAL ANSWER only — never panel details, counts or elapsed —
-# so nothing the user must expand to see leaks into the notification.
+# bounded single line of the FINAL ANSWER only —
 _MAX_SUMMARY_CHARS = 100
 
 
@@ -66,34 +61,6 @@ def final_only_card_enabled() -> bool:
     from utils import env_var_enabled
 
     return env_var_enabled("FEISHU_FINAL_ONLY_CARD")
-
-
-def format_elapsed_seconds(seconds: Any) -> str:
-    """Bounded human elapsed line for the collapsed panel (Chinese)."""
-    secs = int(max(0.0, float(seconds or 0.0)))
-    if secs < 60:
-        return f"用时 {secs} 秒"
-    if secs < 3600:
-        return f"用时 {secs // 60} 分 {secs % 60} 秒"
-    return f"用时 {secs // 3600} 小时 {(secs % 3600) // 60} 分"
-
-
-def _activity_lines(activity: Optional[dict]) -> list[str]:
-    """Safe panel lines: the most recent EXECUTED commands (gate-produced single lines,
-    newest last, bounded), elapsed last. The per-category counts are gone (user request
-    2026-12-26: with the real commands listed the counts are noise); the ``categories``
-    key is still the recorder's evidence that a tool ran this turn, so an activity with
-    no tool call renders no panel at all. Details come from the gateway's gate — never raw
-    tool data or outputs."""
-    if not isinstance(activity, dict):
-        return []
-    categories = activity.get("categories")
-    if not isinstance(categories, dict) or not categories:
-        return []
-    lines = [f"- `{detail}`" for detail in
-             _detail_lines(activity.get("done_details"), _MAX_DONE_DETAILS)]
-    lines.append(f"- {format_elapsed_seconds(activity.get('elapsed_seconds'))}")
-    return lines
 
 
 _PROGRESS_STATUS_ZH = "正在处理"
@@ -105,7 +72,6 @@ _LAST_DETAIL_PREFIX_ZH = "上一条："
 # the snapshot crosses a module boundary and must never break the card budget.
 _MAX_DETAIL_CHARS = 160
 _MAX_RUNNING_DETAILS = 3
-_MAX_DONE_DETAILS = 8
 
 
 def compact_elapsed_seconds(seconds: Any) -> str:
@@ -190,25 +156,17 @@ def _summary_preview(final_text: str) -> str:
 
 
 def build_final_only_card(final_text: str, activity: Optional[dict]) -> Optional[dict]:
-    """Static Feishu card JSON 2.0: final markdown first, then the optional collapsed
-    ``执行详情`` panel. ``None`` when the text cannot be carded (empty / oversize) so the
-    caller delivers the original plain final."""
+    """Static Feishu card JSON 2.0: the final markdown and nothing else. The collapsed
+    ``执行详情`` panel is gone (user request 2026-12-27) — ``activity`` is still accepted so
+    the delivery seam keeps its shape, and is not rendered. ``None`` when the text cannot be
+    carded (empty / oversize) so the caller delivers the original plain final."""
     text = str(final_text or "").strip()
     if not text or len(text) > _MAX_FINAL_TEXT_CHARS:
         return None
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": text}]
-    panel_lines = _activity_lines(activity)
-    if panel_lines:
-        elements.append({
-            "tag": "collapsible_panel",
-            "expanded": False,
-            "header": {"title": {"tag": "plain_text", "content": _PANEL_TITLE}},
-            "elements": [{"tag": "markdown", "content": "\n".join(panel_lines)}],
-        })
     card = {
         "schema": CARD_SCHEMA_VERSION,
-        # Notification preview: a bounded single line of the final answer ONLY — the panel
-        # lines (categories, counts, elapsed) must never ride the notification.
+        # Notification preview: a bounded single line of the final answer ONLY.
         "config": {"summary": {"content": _summary_preview(text)}},
         "body": {"elements": elements},
     }

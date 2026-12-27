@@ -19,6 +19,7 @@ fingerprint covers the details so the card refreshes when the command changes.
 """
 
 from __future__ import annotations
+import json
 
 from types import SimpleNamespace
 
@@ -470,18 +471,17 @@ def test_build_progress_card_dash_when_nothing_running_and_no_detail():
     assert "**正在执行**\n- —" in content, "tools ran (whitelisted out): the honest dash line"
 
 
-def test_build_final_only_card_panel_lists_recent_commands():
+def test_build_final_only_card_is_the_answer_alone():
+    """The final card no longer lists executed commands: its 执行详情 panel was removed on
+    request (2026-12-27). The commands are on the live card while they run; the finished
+    card carries the answer and nothing else."""
     from plugins.platforms.feishu.final_only_card import build_final_only_card
 
     activity = {"categories": {"terminal": 2, "web": 1}, "elapsed_seconds": 63.0,
                 "done_details": ["git status --short", "飞书 审批 API 文档"]}
     card = build_final_only_card("最终答复", activity)
-    panel_md = card["body"]["elements"][1]["elements"][0]["content"]
-    panel_lines = panel_md.split("\n")
-    assert not any("×" in line for line in panel_lines), "no category counts in the panel"
-    assert "- `git status --short`" in panel_lines
-    assert "- `飞书 审批 API 文档`" in panel_lines
-    assert panel_lines[-1].startswith("- 用时")
-    commands = [i for i, line in enumerate(panel_lines) if line.startswith("- `")]
-    assert commands and min(commands) == 0 and max(commands) < len(panel_lines) - 1, \
-        "command lines open the panel, the elapsed line closes it"
+    assert card is not None
+    assert card["body"]["elements"] == [{"tag": "markdown", "content": "最终答复"}]
+    dumped = json.dumps(card, ensure_ascii=False)
+    for gone in ("git status --short", "飞书 审批 API 文档", "用时", "执行详情", "collapsible_panel"):
+        assert gone not in dumped, f"executed-command data rode the final card: {gone}"

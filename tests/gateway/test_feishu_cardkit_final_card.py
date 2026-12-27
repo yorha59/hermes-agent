@@ -870,9 +870,9 @@ def test_read_sites_tolerate_legacy_ctx_without_final_card_attrs():
 
 
 @pytest.mark.asyncio
-async def test_final_send_is_one_static_card_with_collapsed_details(monkeypatch):
-    """Flag on: the final is ONE interactive send — final markdown visible, safe Chinese
-    category summaries + elapsed folded into a default-collapsed 执行详情 panel."""
+async def test_final_send_is_one_static_card_answer_only(monkeypatch):
+    """Flag on: the final is ONE interactive send carrying the final markdown alone (the
+    collapsed 执行详情 panel was removed on request, 2026-12-27)."""
     monkeypatch.setenv("FEISHU_FINAL_ONLY_CARD", "1")
     adapter, api = _feishu_adapter()
 
@@ -893,19 +893,11 @@ async def test_final_send_is_one_static_card_with_collapsed_details(monkeypatch)
     assert card["config"]["summary"]["content"] == FINAL_TEXT
     elements = card["body"]["elements"]
     assert elements[0] == {"tag": "markdown", "content": FINAL_TEXT}
-    assert len(elements) == 2, "final markdown + one details panel"
-
-    panel = elements[1]
-    assert panel["tag"] == "collapsible_panel"
-    assert panel["expanded"] is False
-    assert panel["header"]["title"] == {"tag": "plain_text", "content": "执行详情"}
-
-    panel_md = panel["elements"][0]["content"]
-    assert "- 用时" in panel_md
-    # No per-category counts (user request 2026-12-26): the panel is commands + elapsed.
-    assert "×" not in panel_md and "执行命令" not in panel_md
-    # Elapsed lives inside the panel only — the visible body carries the answer alone.
-    assert "用时" not in elements[0]["content"]
+    # The 执行详情 panel is gone (user request 2026-12-27): the final card is the answer alone.
+    assert elements == [{"tag": "markdown", "content": FINAL_TEXT}], "final markdown only: no details panel"
+    dumped = json.dumps(card, ensure_ascii=False)
+    for gone in ("collapsible_panel", "执行详情", "用时", "×", "执行命令"):
+        assert gone not in dumped, f"the removed panel came back: {gone}"
 
 
 @pytest.mark.asyncio
@@ -943,10 +935,8 @@ async def test_gateway_snapshot_flows_to_the_card_through_the_event(monkeypatch)
 
     assert result.success is True
     card = _sent_card(api)
-    panel = card["body"]["elements"][1]
-    assert panel["tag"] == "collapsible_panel"
-    assert "×" not in panel["elements"][0]["content"], "no category counts in the panel"
-    assert "- 用时" in panel["elements"][0]["content"]
+    assert card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}], \
+        "the snapshot no longer renders anything on the final card: the answer alone"
 
 
 @pytest.mark.asyncio
@@ -988,9 +978,10 @@ async def test_card_payload_carries_no_raw_tool_data(monkeypatch):
     await adapter.send_final_ledgered(event, "k", FINAL_TEXT, {})
 
     payload = api.calls[0]["request"].request_body.content
-    # The gated details ARE the feature: bounded single-line command/query text.
-    assert "git status --short" in payload
-    assert "飞书 审批 API 文档" in payload
+    # The final card carries the answer alone (panel removed 2026-12-27): even the GATED
+    # command details stay off it — they are shown on the LIVE card while the turn runs.
+    for detail in ("git status --short", "飞书 审批 API 文档"):
+        assert detail not in payload, f"command detail rode the final card: {detail}"
     # Never a tool output, an un-gated raw argument, a raw tool name or interim prose.
     for banned in ("web_search", "read_file", "terminal", "OUTPUT: 0 files changed",
                    "hunter2", "--password", "让我先查一下", "reasoning"):
@@ -1085,24 +1076,20 @@ def test_build_final_only_card_shape():
     assert card["schema"] == "2.0"
     # Notification preview: the bounded single-line final answer — never empty config, never details.
     assert card["config"] == {"summary": {"content": FINAL_TEXT}}
-    elements = card["body"]["elements"]
-    assert elements[0]["tag"] == "markdown"
-    assert elements[0]["content"] == FINAL_TEXT
-    panel = elements[1]
-    assert panel["tag"] == "collapsible_panel"
-    assert panel["expanded"] is False
-    assert panel["header"]["title"]["content"] == "执行详情"
-    # Live Feishu rejects unknown properties on collapsible_panel (230099/200621).
-    assert "background_style" not in panel
-    assert all(el["tag"] == "markdown" for el in panel["elements"])
-
-    # An unknown category key is never rendered raw — no counts are rendered at all, and
-    # the panel still opens (a tool ran) holding the elapsed line only.
-    odd = build_final_only_card("ok", {"categories": {"martian_tool": 3}, "elapsed_seconds": 5})
-    assert odd is not None
-    odd_panel = odd["body"]["elements"][1]["elements"][0]["content"]
-    assert odd_panel == "- 用时 5 秒"
-    assert "martian_tool" not in json.dumps(odd, ensure_ascii=False)
+    # The final card is the answer alone: no 执行详情 panel whatever the snapshot holds
+    # (user request 2026-12-27). The activity argument is accepted and not rendered.
+    assert card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}]
+    assert "collapsible_panel" not in json.dumps(card)
+    assert "background_style" not in json.dumps(card)
+    for snapshot in (ACTIVITY, None, {"categories": {"martian_tool": 3}, "elapsed_seconds": 5},
+                     {"categories": {"terminal": 9}, "elapsed_seconds": 3725,
+                      "done_details": ["git status --short"], "running_details": ["rm -rf /"]}):
+        variant = build_final_only_card("ok", snapshot)
+        assert variant is not None
+        assert variant["body"]["elements"] == [{"tag": "markdown", "content": "ok"}], snapshot
+        dumped = json.dumps(variant, ensure_ascii=False)
+        for gone in ("martian_tool", "git status --short", "rm -rf", "用时", "执行详情"):
+            assert gone not in dumped, f"snapshot data rendered on the final card: {gone}"
 
     assert build_final_only_card("", ACTIVITY) is None
     assert build_final_only_card("x" * 6001, ACTIVITY) is None
@@ -1135,13 +1122,15 @@ def test_config_summary_is_bounded_single_line_final_preview_only():
     assert bare["config"]["summary"]["content"] == summary
 
 
-def test_format_elapsed_seconds():
-    from plugins.platforms.feishu.final_only_card import format_elapsed_seconds
+def test_panel_renderers_are_gone_with_the_panel():
+    """The 执行详情 panel and everything only it used were removed together (2026-12-27):
+    a leftover helper is a leftover way to put the panel back."""
+    import plugins.platforms.feishu.final_only_card as mod
 
-    assert format_elapsed_seconds(0) == "用时 0 秒"
-    assert format_elapsed_seconds(42) == "用时 42 秒"
-    assert format_elapsed_seconds(63) == "用时 1 分 3 秒"
-    assert format_elapsed_seconds(3725) == "用时 1 小时 2 分"
+    for name in ("format_elapsed_seconds", "_activity_lines", "_PANEL_TITLE", "_MAX_DONE_DETAILS"):
+        assert not hasattr(mod, name), name
+    with open(mod.__file__, encoding="utf-8") as handle:
+        assert not any("collapsible_panel" in line for line in handle)
 
 
 # ── live card (v3): ONE card message, created early, updated in place ─────────────────────
@@ -1292,13 +1281,8 @@ async def test_live_card_turn_is_one_message_updated_in_place(monkeypatch, tmp_p
             assert call["request"].message_id == live_id, "every rewrite targets the same message"
 
     final_card = json.loads(final_call["request"].request_body.content)
-    assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
-    panel = final_card["body"]["elements"][1]
-    assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
-    panel_md = panel["elements"][0]["content"]
-    assert panel_md.startswith("- ") and "\n- 用时" in panel_md or panel_md.startswith("- 用时"), \
-        f"panel = (recent commands +) elapsed, got: {panel_md!r}"
-    assert "×" not in panel_md, "no category counts"
+    assert final_card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}], \
+        "the final rewrite carries the answer alone: no details panel"
 
     # Never twice: a repeated final send on the same event is a no-op, not a second card.
     again, _ = await adapter.send_final_ledgered(event, "agent:main:feishu:dm:oc_1", FINAL_TEXT, {})
@@ -1416,11 +1400,8 @@ async def test_live_card_lists_real_commands(monkeypatch, tmp_path):
     _evt, send_result = await _deliver_final(adapter, result)
     assert send_result.success is True
     final_card = json.loads(api.calls[-1]["request"].request_body.content)
-    panel = final_card["body"]["elements"][1]
-    assert panel["tag"] == "collapsible_panel"
-    panel_md = panel["elements"][0]["content"]
-    assert "- `git status --short && git log -1`" in panel_md
-    assert "- `飞书 审批 API 文档`" in panel_md
+    assert final_card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}], \
+        "the final card is the answer alone: the commands lived on the live card only"
 
 
 @pytest.mark.asyncio
@@ -1464,11 +1445,8 @@ async def test_live_card_rewrites_use_patch_not_put(monkeypatch, tmp_path):
         assert card["schema"] == "2.0"
 
     final_card = json.loads(rewrites[-1]["request"].request_body.content)
-    assert final_card["body"]["elements"][0] == {"tag": "markdown", "content": FINAL_TEXT}
-    panel = final_card["body"]["elements"][1]
-    assert panel["tag"] == "collapsible_panel"
-    assert panel["expanded"] is False
-    assert "- 用时" in panel["elements"][0]["content"] and "×" not in panel["elements"][0]["content"]
+    assert final_card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}], \
+        "the final rewrite carries the answer alone: no details panel"
 
 
 @pytest.mark.asyncio
@@ -2191,16 +2169,14 @@ async def test_queued_chain_first_turn_rewrites_its_own_card(monkeypatch, tmp_pa
         "exactly two cards: the first turn's and the follow-up's — never a third for the close"
     first_live_id, second_live_id = "om_new_1", "om_new_2"
 
-    # The first turn's final: ONE in-place rewrite of ITS card, carrying its answer and the
-    # 执行详情 panel (the queued lane's synthetic event carried the stamps).
+    # The first turn's final: ONE in-place rewrite of ITS card carrying its answer alone
+    # (the queued lane's synthetic event carried the stamps).
     first_finals = [c for c in api.calls if c["api"] == "patch" and c["request"].message_id == first_live_id]
     assert first_finals, "the first turn's final rewrites its own live card"
     first_final_card = json.loads(first_finals[-1]["request"].request_body.content)
     assert first_final_card["body"]["elements"][0]["content"] == FINAL_TEXT
-    panels = [el for el in first_final_card["body"]["elements"] if el.get("tag") == "collapsible_panel"]
-    assert panels, "the first turn's final card keeps its 执行详情 panel"
-    assert "- 用时" in panels[0]["elements"][0]["content"], "panel = recent commands + elapsed"
-    assert "×" not in panels[0]["elements"][0]["content"], "no category counts"
+    assert first_final_card["body"]["elements"] == [{"tag": "markdown", "content": FINAL_TEXT}], \
+        "the first turn's final card is its answer alone: no details panel"
     for call in first_finals:
         content = json.loads(call["request"].request_body.content)["body"]["elements"][0]["content"]
         assert "已结束" not in content, "the first turn's card is REWRITTEN, never closed"
