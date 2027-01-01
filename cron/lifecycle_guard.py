@@ -22,6 +22,8 @@ from typing import Callable, Iterator, Optional
 
 from cron import script_reader
 
+from hermes_platform.host.facts import os_family
+
 logger = logging.getLogger(__name__)
 
 
@@ -80,7 +82,9 @@ _GATEWAY_LIFECYCLE_PATTERN = re.compile(
 # literal PID equal to the gateway's own is refused only when the caller passes ``gateway_pid``
 # (same PID namespace by construction, see `_targets_gateway_pid`).
 _INTERPRETER_IMAGE_RE = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
-_HOST_INTERPRETER_NAME = Path(sys.executable).name.lower() if sys.executable else ""
+_HOST_INTERPRETER_NAME = Path(sys.executable).name.lower().removesuffix(".exe") if sys.executable else ""
+# macOS launchd runs the gateway through osascript to preserve its TCC identity.
+_HOST_PROCESS_NAMES = ("python", _HOST_INTERPRETER_NAME) + (("osascript",) if os_family() == "darwin" else ())
 _KILLER_VALUE_OPTIONS = {
     # procps pkill/pgrep options that consume the next token, so the value is never the pattern.
     "pkill": frozenset({
@@ -107,8 +111,8 @@ _GATEWAY_CMDLINE_TOKEN_RE = re.compile(r"(?i)hermes_cli|\bhermes\b[^\n]*\bgatewa
 # Rejection text for Branch E, shared by every tool surface that runs the guard so the agent is
 # pointed at the ownership-scoped route (proc_* id / explicit PID) rather than the shell.
 HOST_INTERPRETER_KILL_REJECTION = (
-    "Blocked: this command kills every process whose image/name matches the Python "
-    "interpreter, which is the process hosting this gateway (and this command). "
+    "Blocked: this command kills processes matching the gateway interpreter or its "
+    "launcher (including osascript on macOS), which would stop this gateway. "
     "Stop only the process you own instead: process(action=\"kill\", session_id=\"proc_…\") "
     "for a background job Hermes started, or kill/taskkill by its explicit PID."
 )
@@ -123,10 +127,10 @@ def _is_interpreter_image(value: str, *, substring: bool = False) -> bool:
         return False
     if name.endswith("*"):
         prefix = name.rstrip("*")
-        return "python".startswith(prefix) or _HOST_INTERPRETER_NAME.startswith(prefix)
-    if _INTERPRETER_IMAGE_RE.match(name) or name == _HOST_INTERPRETER_NAME.removesuffix(".exe"):
+        return any(process_name.startswith(prefix) for process_name in _HOST_PROCESS_NAMES)
+    if _INTERPRETER_IMAGE_RE.match(name) or name in _HOST_PROCESS_NAMES:
         return True
-    return substring and len(name) >= 2 and "python".startswith(name)
+    return substring and len(name) >= 2 and any(process_name.startswith(name) for process_name in _HOST_PROCESS_NAMES)
 
 
 def _pattern_reaches_host_interpreter(pattern: str, *, full_cmdline: bool, exact: bool) -> bool:
@@ -205,6 +209,37 @@ def _segment_names_host_interpreter(tokens: list[str], killers: frozenset[str]) 
     return False
 
 
+def _contains_ps_host_interpreter_kill(text: str) -> bool:
+    """Recognize a ps/name-filter/PID-kill pipeline, bounded by shell command separators."""
+    for line in _split_logical_lines(text):
+        try:
+            segments = _split_segments(_shlex_tokens(line), keep_controls=True)
+            ps_seen = selected = False
+            for segment in segments:
+                if len(segment) == 1 and set(segment[0]) <= _CONTROL_CHARS:
+                    if segment[0] not in ("|", "|&"):
+                        ps_seen = selected = False
+                    continue
+                index = _executed_command_index(segment)
+                if index is None:
+                    continue
+                name = _executable_name(segment[index]).lower()
+                args = segment[index + 1:]
+                if name == "ps":
+                    ps_seen = True
+                elif ps_seen and name in ("grep", "egrep", "fgrep", "rg"):
+                    inverted = any(a == "--invert-match" or re.match(r"^-[^-]*v", a) for a in args)
+                    if not inverted:
+                        selected |= any(_pattern_reaches_host_interpreter(a, full_cmdline=True, exact=False)
+                                        for a in args if not a.startswith("-"))
+                elif selected and (name == "kill" or name == "xargs" and any(
+                        _executable_name(a) == "kill" for a in args)):
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
 def contains_host_interpreter_kill(text: str) -> bool:
     """Branch E entrypoint: a process killer aimed at the interpreter image hosting the gateway, or a
     name-derived PID feed into one (`pgrep python | xargs kill`, `kill $(pidof python3)`,
@@ -212,6 +247,8 @@ def contains_host_interpreter_kill(text: str) -> bool:
     argv lists resolve the same way the shell resolves them."""
     normalized = _SHELL_LINE_CONTINUATION.sub(" ", text)
     kill_verb_present = bool(_KILL_VERB_RE.search(normalized))
+    if kill_verb_present and _contains_ps_host_interpreter_kill(normalized):
+        return True
     for segment in _iter_command_segments(normalized):
         joined = " ".join(segment)
         stripped = _ARGV_LIST_PUNCTUATION.sub(" ", joined)
