@@ -60,3 +60,39 @@ async def test_completion_retry_does_not_starve_other_profile(monkeypatch):
     assert runner._enqueue_process_completion_notification.await_count == 2
     assert pending.get_nowait() is refused
     assert pending.empty()
+
+
+def test_startup_registers_process_notification_watcher(monkeypatch):
+    monkeypatch.setattr("gateway.dependency_generation_exit.arm_dependency_generation_watcher", lambda _r: None)
+    assert "_process_notification_watcher" in GatewayRunner._POST_RECONNECT_WATCHERS
+    spawned = []
+    runner = SimpleNamespace(
+        _PRE_RECONNECT_WATCHERS=GatewayRunner._PRE_RECONNECT_WATCHERS,
+        _POST_RECONNECT_WATCHERS=GatewayRunner._POST_RECONNECT_WATCHERS,
+        _failed_platforms={},
+        _spawn_reconnect_watcher=lambda: None,
+        _start_owner_watchers=lambda: None,
+        _drain_control_watcher=lambda: None,
+        _spawn_supervised=lambda _fn, name, **_kw: spawned.append(name),
+    )
+    for name in (*GatewayRunner._PRE_RECONNECT_WATCHERS, *GatewayRunner._POST_RECONNECT_WATCHERS):
+        setattr(runner, name, lambda: None)
+    GatewayRunner._start_spawn_background_watchers(runner)
+    assert "process_notification_watcher" in spawned
+
+
+def test_queue_completion_carries_parent_session_id():
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    reg = ProcessRegistry()
+    session = ProcessSession(
+        id="proc_test_parent",
+        command="echo done",
+        session_key="agent:main:feishu:dm:oc_1",
+        parent_session_id="sess_parent_42",
+        exited=True,
+        exit_code=0,
+    )
+    reg._queue_completion(session)
+    evt = reg.completion_queue.get_nowait()
+    assert evt["type"] == "completion"
+    assert evt["parent_session_id"] == "sess_parent_42"

@@ -499,6 +499,8 @@ async def test_scenario_a_busy_steer_queues_without_receipt_one_card_per_turn(
     second = _event(chat_id="oc_a", message_id="om_in_2")
     second.text = "second question"
     assert await runner._handle_active_session_busy_message(second, sk) is True
+    from gateway.session_ingress_burst import busy_notices_sent
+    await busy_notices_sent(adapter, runner._session_key_for_source(second.source))
 
     calls_after_busy = len(api.calls)
     assert calls_after_busy >= 1 and all(
@@ -559,6 +561,8 @@ async def test_scenario_a_busy_receipt_is_sent_when_flag_off(tmp_path, monkeypat
     second = _event(chat_id="oc_a", message_id="om_in_2")
     second.text = "second question"
     assert await runner._handle_active_session_busy_message(second, sk) is True
+    from gateway.session_ingress_burst import busy_notices_sent
+    await busy_notices_sent(adapter, runner._session_key_for_source(second.source))
 
     receipts = _plain_sends(api)
     assert receipts, "flag off: the busy/steer receipt IS sent"
