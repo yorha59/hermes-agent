@@ -512,6 +512,11 @@ class GatewayTurnHygieneMixin:
     async def _hmwa_hygiene_notify(self, source, meta, message, what):
         """Best-effort user notice on the hygiene thread; failure is logged, never raised."""
         from gateway.bot_peer_notices import automatic_notices_allowed
+        # A final-only (single-card) turn stays silent until its one card: every hygiene notice
+        # (turn-hold, timeout, abort, aux-fallback) would land ahead of it as plain text.
+        from gateway.run_turn_final_card import final_only_card_active
+        if final_only_card_active(source):
+            return
         try:
             _adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
             if _adapter and source.chat_id:
@@ -613,9 +618,13 @@ class GatewayTurnHygieneMixin:
             "proceeding without compression this turn%s",
             session_entry.session_id, time.monotonic() - attempt.wait_started, _log_suffix,
         )
-        await self._hmwa_hygiene_notify(
-            source, attempt.meta, t("gateway.compress.turnhold_deferred"), "compression-turnhold notice",
-        )
+        # A final-only (single-card) turn stays silent until its one final card: the turn-hold
+        # notice would land mid-turn ahead of it. Every other outcome of this handler is unchanged.
+        from gateway.run_turn_final_card import final_only_card_active
+        if not final_only_card_active(source):
+            await self._hmwa_hygiene_notify(
+                source, attempt.meta, t("gateway.compress.turnhold_deferred"), "compression-turnhold notice",
+            )
         raise exc
 
     async def _hmwa_hygiene_on_timeout(self, attempt, hs, session_entry, session_key, source, exc):

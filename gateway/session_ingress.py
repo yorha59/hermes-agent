@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 from contextvars import ContextVar
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
@@ -190,6 +190,51 @@ def _registry(authority, name):
         found = {}
         setattr(authority, name, found)
     return found
+
+
+# Delivery stamps the turn's execution sets on the event it runs (the Feishu final-only card's
+# live-card id, activity snapshot and interrupt reason). Plain attribute names on purpose:
+# gateway/session_* never imports the plugin that defines them.
+_DELIVERY_STAMP_FIELDS = ('_hermes_final_card_activity', '_hermes_final_card_live_id',
+                          '_hermes_final_card_interrupt_reason')
+
+
+def _delivery_stamps(authority):
+    return _registry(authority, 'delivery_stamps')
+
+
+def _capture_delivery_stamps(authority, admission_id, event) -> None:
+    """Record the executed turn's delivery stamps for the event that will deliver its reply.
+
+    A plain {field: value} dict — never the event itself: its text and media must not be pinned
+    by this process-local registry. Taken AFTER the handler returns (the stamps land on the
+    executed event only at the turn's end) and unconditionally: a silent or empty reply still
+    owes its chat the live card's close/rewrite."""
+    stamps = {name: getattr(event, name) for name in _DELIVERY_STAMP_FIELDS
+              if getattr(event, name, None) is not None}
+    if stamps:
+        _delivery_stamps(authority)[admission_id] = stamps
+
+
+def hand_back_delivery_stamps(authority, admission_id, target_event) -> None:
+    """Copy the executed turn's delivery stamps onto the event that delivers its reply (the native
+    waiter's own event). The drain runs a RESTORED copy of the event; stamps set on that copy during
+    the turn (Feishu live-card id / activity snapshot) must reach the adapter's send or it duplicates.
+    Consumed exactly once: the record is popped whether or not a target uses it."""
+    stamps = _delivery_stamps(authority).pop(admission_id, None)
+    if not stamps or target_event is None:
+        return
+    for name, value in stamps.items():
+        setattr(target_event, name, value)
+
+
+def move_delivery_stamps(source, target) -> None:
+    """Move the delivery stamps from the event that waited to the clone that sends (the busy-queue
+    lane): set on the target AND deleted off the source, so one stamp is never spent by both."""
+    for name in _DELIVERY_STAMP_FIELDS:
+        if hasattr(source, name):
+            setattr(target, name, getattr(source, name))
+            delattr(source, name)
 
 
 def waiter_replies(authority):
@@ -468,6 +513,12 @@ async def _execute_claimed(authority, ref, row):
             with _adapter_turn(adapter, event), \
                     _wait_evidence(authority, ref, row, live.source, event):
                 response = await authority.runner._handle_message(event)
+            # The turn's delivery stamps (Feishu live-card id / activity snapshot) land on the
+            # executed event only at its end: capture them AFTER the handler returns — and
+            # unconditionally (a silent/empty reply still owes its chat the card's rewrite),
+            # independent of ``native`` and of ``response``: a drain may hand the delivery back
+            # to a waiter registered after the turn started.
+            _capture_delivery_stamps(authority, row['admission_id'], event)
             result = captured.get('terminal_result', captured.get('result'))
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.
@@ -488,7 +539,14 @@ async def _execute_claimed(authority, ref, row):
                 **({'session_usage': captured['session_usage']} if 'session_usage' in captured else {})}
             from hermes_cli.provider_auth_monitor import notify_failed_turn_result
             notify_failed_turn_result(result)
-            if not is_api and response:
+            # An empty reply still owes its chat the live card's terminal when the turn left
+            # one behind (stamps captured above): an abnormal/interrupted turn's 已中断 card,
+            # or the quiet 已结束 close of a silent one.
+            _has_card_terminal = bool(
+                getattr(event, '_hermes_final_card_live_id', None)
+                or getattr(event, '_hermes_final_card_interrupt_reason', None)
+            )
+            if not is_api and (response or (not native and _has_card_terminal)):
                 adapter = authority.runner._adapter_for_source(event.source)
                 if adapter is not None:
                     # A recovered turn with no live delivery waiter: the drain sends this only after
@@ -510,6 +568,8 @@ async def _execute_claimed(authority, ref, row):
             _take_post_delivery(authority, row['admission_id'], event, route)
         if not handed:
             await _release_turn_marker(authority, event)
+            # The turn never reached settlement: nothing will hand these stamps to a waiter.
+            _delivery_stamps(authority).pop(row['admission_id'], None)
         claimed_execution.reset(claim_token)
         executing_admission.reset(token)
         execution_result.reset(result_token)
@@ -683,11 +743,18 @@ async def deliver_settled(authority, admission_id):
 
 async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
-    nothing to send, or at least one send that succeeded)."""
+    nothing to send, or at least one send that succeeded).
+
+    An EMPTY reply still closes the turn's live card (the settle lane's twin of the adapter
+    lifecycle's no-text branch): without it an interrupted turn's card stays 正在处理 forever."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
     from gateway.profile_scope_prefetch import prefetched_delivery_scopes
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
+        _close_live = getattr(adapter, '_close_live_card_if_any', None)
+        if _close_live is not None:
+            with suppress(Exception):
+                await _close_live(event)
         return True
     # A Grok Voice hand-off the voice model already spoke: its text stays out of the channel unless
     # mirrored, attachments still go (``_process_message_background``'s rule).
@@ -753,6 +820,9 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             # The ledgered send releases the marker off the event it sends, and sends by the
             # delivery choice the turn handed back to ``event`` (a spoken hand-off stays voice-only).
             _move_marker(event, delivery_event)
+            # The turn's delivery stamps reached ``event`` (the adopter) at settle; the CLONE below
+            # is what sends — move them too, or a busy-queued message still mints a second card.
+            move_delivery_stamps(event, delivery_event)
             delivery_event._turn_marker_handoff = event._turn_marker_handoff
             _hand_back_delivery_choice(event, delivery_event)
             delivered = await deliver_response(adapter, delivery_event, session_key, response)
@@ -768,6 +838,12 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
             # which listens on the adopter (``event``).
             await adapter._release_turn_marker(delivery_event)
             await adapter._release_turn_marker(event)
+            # A delivery event is single-use: the one-shot final-card stamps must not survive
+            # onto a later send of the same object (a stale ``_hermes_final_card_final_done``
+            # would swallow its next reply outright).
+            from gateway.run_turn_final_card import clear_final_card_stamps
+            clear_final_card_stamps(delivery_event)
+            clear_final_card_stamps(event)
             await _run_own_post_delivery(adapter, session_key, event)
 
     token, commit_token = busy_acceptance.set(accepted), busy_commit.set(committed)

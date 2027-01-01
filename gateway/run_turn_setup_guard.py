@@ -234,8 +234,10 @@ def pending_setup_busy_notice(runner, session_key: str, source) -> Optional[str]
     import os
     import time
     from gateway.run import _AGENT_PENDING_SENTINEL, _float_env
+    from gateway.run_turn_final_card import final_only_card_active
     if (os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true"
-            or not automatic_notices_allowed(source)):
+            or not automatic_notices_allowed(source)
+            or final_only_card_active(source)):
         return None
     timeout = _float_env("HERMES_SESSION_STALL_TIMEOUT", 300)
     state = runner._peek_session_state(session_key)

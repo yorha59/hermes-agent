@@ -272,13 +272,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         metadata: Optional[dict[str, Any]] = None, event_message_id: Optional[str] = None,
         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+        final_card_stamps: Optional[tuple] = None,
     ) -> bool:
         """Deliver a queued response using the normal text+attachment split.
 
         ``session_key`` lets the text send record a delivery-ledger obligation like the normal final
         send does, keyed on ``inbound_message_id`` (the raw inbound id, distinct from the
         ``event_message_id`` reply anchor); see ``_send_queued_final_text``. Without a key the send
-        stays unledgered.
+        stays unledgered. ``final_card_stamps`` (live-card id, activity snapshot) ride that send so
+        a Feishu final-only turn rewrites its ONE card in place instead of minting a second.
 
         Returns whether the caller may treat this turn's final as delivered. True: the stream had
         already delivered it, the reconcile edit landed, the send succeeded, or there was nothing
@@ -336,7 +338,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 if not _reconciled:
                     _sent = await self._send_queued_final_text(
                         adapter, source, text_content, metadata, event_message_id, session_key,
-                        inbound_message_id)
+                        inbound_message_id, final_card_stamps=final_card_stamps)
                     if not getattr(_sent, "success", False):
                         # The text never landed. Report it undelivered and skip the attachments too:
                         # the caller's normal completion send replays the whole response (text and
@@ -363,7 +365,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     async def _send_queued_final_text(
         self, adapter, source: SessionSource, text_content: str, metadata: Optional[dict[str, Any]],
         event_message_id: Optional[str], session_key: Optional[str],
-        inbound_message_id: Optional[str] = None,
+        inbound_message_id: Optional[str] = None, final_card_stamps: Optional[tuple] = None,
     ):
         """Send a queued-lane final through the same ledger bracket as the normal final
         (``send_final_ledgered``). This lane used to call ``adapter.send`` bare and discard the
@@ -374,9 +376,13 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
         if session_key and isinstance(adapter, BasePlatformAdapter):
+            event = self._queued_ledger_event(source, inbound_message_id, session_key)
+            if final_card_stamps is not None:
+                # A Feishu final-only turn: the first turn's own live card and activity snapshot,
+                # so its final is ONE in-place rewrite of that card — never a close + a second card.
+                event._hermes_final_card_live_id, event._hermes_final_card_activity = final_card_stamps
             result, _ = await adapter.send_final_ledgered(
-                self._queued_ledger_event(source, inbound_message_id, session_key),
-                session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
+                event, session_key, text_content, _mark_notify_metadata(metadata), reply_to=event_message_id)
         else:
             result = await adapter.send(source.chat_id, text_content, metadata=metadata)
         if not getattr(result, "success", False):

@@ -135,6 +135,12 @@ class TurnContext:
     _native_slack_task_cards: bool = False
     native_tool_start_callback: Optional[Callable] = None
     native_tool_complete_callback: Optional[Callable] = None
+    # Feishu single-card (final-only) wiring: the per-deployment flag snapshot, the per-turn
+    # activity recorder and the live-card controller. All stay None/off until the turn
+    # wiring sets them, so every pre-feature constructor call keeps working.
+    final_only_card: bool = False
+    final_card_recorder: Any = None
+    final_card_live: Any = None
 
     @property
     def _status_adapter(self) -> Any:

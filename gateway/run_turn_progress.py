@@ -267,6 +267,23 @@ class GatewayTurnProgressMixin:
             self._progress_subagent_notice(preview, kwargs)
             return
         self._progress_live_status(event_type, tool_name, args)
+        # Feishu single-card: the recorder tallies per-tool activity for the final card and the
+        # live controller wakes to refresh the one card. Runs before every display gate (a
+        # tool-progress-off turn still records); a detail-gate failure degrades to no detail.
+        recorder = getattr(ctx, "final_card_recorder", None)
+        if recorder is not None and ctx._run_still_current():
+            if event_type == "tool.started" and tool_name and tool_name != "_thinking":
+                from gateway.run_turn_final_card_detail import safe_command_detail
+                try:
+                    detail = safe_command_detail(tool_name, args)
+                except Exception:  # health: allow BLE001 -- display-only gate: a failure degrades to no detail, never breaks the turn
+                    detail = ""
+                recorder.note_tool_started(tool_name, detail)
+            elif event_type == "tool.completed" and tool_name:
+                recorder.note_tool_finished(tool_name)
+        live = getattr(ctx, "final_card_live", None)
+        if live is not None and (event_type in ("tool.started", "tool.completed") or event_type == "_thinking"):
+            live.note_progress()
         # "log" mode: append tool.started lines to the log queue, silent in chat. Handled before
         # the progress_queue guard because log mode runs without a chat progress queue.
         if ctx.log_queue is not None and event_type == "tool.started" and tool_name and tool_name != "_thinking":

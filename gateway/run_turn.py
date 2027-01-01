@@ -44,6 +44,10 @@ from gateway.session import (
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_worker_return import mark_worker_returned, worker_completed
 from gateway.run_turn_bubble_cleanup import register_bubble_cleanup, settle_turn_senders
+from gateway import run_turn_final_card as _final_card
+from gateway.run_turn_stream_flush import _await_stream_task
+from gateway.run_turn_tool_log import _tool_call_logger
+from gateway.run_turn_hygiene_reason import hygiene_no_commit_reason
 from gateway.turn_context import TurnContext
 from gateway.turn_setup_io import read_display_settings
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -60,61 +64,10 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
-_tool_call_logger_lock = threading.Lock()
-
-
-def _tool_call_logger() -> logging.Logger:
-    """Process-wide ``hermes.tool_calls`` Logger + one RotatingFileHandler on logs/tool_calls.log.
-    Named Loggers live in ``logging.Logger.manager.loggerDict`` forever, so the former per-turn name
-    (``hermes.tool_calls.<id(log_queue)>``) leaked one Logger per logged turn (#62950); a single
-    shared handler also keeps concurrent turns from double-writing lines."""
-    tool_logger = logging.getLogger("hermes.tool_calls")
-    with _tool_call_logger_lock:
-        if not tool_logger.handlers:
-            from logging.handlers import RotatingFileHandler
-            from agent.redact import RedactingFormatter
-            from gateway.run import _hermes_home
-
-            log_dir = _hermes_home / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(
-                log_dir / "tool_calls.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8",
-            )
-            handler.setFormatter(RedactingFormatter("%(message)s"))
-            tool_logger.setLevel(logging.INFO)
-            tool_logger.propagate = False
-            tool_logger.addHandler(handler)
-    return tool_logger
-
-
 
 def _unexpected_silence_reply() -> str:
     """Reply when the model returned only a silence marker for a message that needed an answer."""
     return t("gateway.errors.unexpected_silence")
-
-
-def hygiene_no_commit_reason(agent) -> str:
-    """Name WHY a hygiene compression left the session id unchanged with no in-place commit.
-    The terminal ``else`` used to blame "no session_db on the hygiene agent" for every route into it,
-    but that is one of several causes (#71097): an attempt that ABORTED before any commit boundary
-    (lock skip, transient cooldown, summary timeout, codex thread interrupted) leaves
-    ``_last_compression_attempt_in_place`` at ``None``; a DB-less agent is only the case when
-    ``_session_db`` really is missing. Read the per-attempt signals the compressor sets, in that order."""
-    if not bool(getattr(agent, "_last_compression_attempt_recorded", False)):
-        return "compression did not run"
-    lock_skip = getattr(agent, "_compression_skipped_due_to_lock", None)
-    if lock_skip is True or isinstance(lock_skip, str):
-        return "attempt skipped: compression lease held by another process"
-    blocked = getattr(agent, "_compression_blocked_transient", None)
-    if blocked:
-        return f"attempt blocked: {blocked}"
-    if getattr(agent, "_last_compression_attempt_in_place", None) is None:
-        detail = "summary timed out" if getattr(agent, "_last_compression_timed_out", False) else "aborted before commit"
-        warning = getattr(agent, "_last_compression_summary_warning", None)
-        return f"attempt {detail}" + (f": {warning}" if warning else "")
-    if getattr(agent, "_session_db", None) is None:
-        return "no session_db on the hygiene agent"
-    return "in-place commit did not complete"
 
 
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin
@@ -158,6 +111,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             self._clear_session_env(_session_env_tokens)
             return None
         history, message_text = prepared.history, prepared.message_text
+        _final_card_handoff: dict[str, Any] = {}  # exception terminal handed back (see the except)
 
         try:
             # Capture the launch session id so post-run compression publication is identity-guarded
@@ -184,6 +138,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                _final_card_handoff=_final_card_handoff,
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
             mark_worker_returned()  # only post-turn work is left: a Stop or steer now reaches no agent
@@ -199,10 +154,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if isinstance(agent_result.get("_notification_reply_muted"), bool):
                     event._notification_reply_muted = agent_result["_notification_reply_muted"]
+                _final_card.attach_event_activity(event, agent_result)  # snapshot → the final send
 
             await self._hmwa_stop_typing_for_turn(event, source)
 
             if not self._is_session_run_current(_quick_key, run_generation):
+                _final_card.stamp_stale_interrupt_reason(event, source)  # superseded: /stop or /new
                 if source.platform == Platform.LOCAL:
                     await settle_stale_local_reply(self, agent_result, prepared.persist_user_display_kind, event.reply_expected)
                 self._hmwa_discard_stale_result(source, _quick_key, run_generation)
@@ -216,7 +173,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             if _intentional_silence:
                 self._hmwa_pause_typing_after_silence(event, source)
-            response = self._usage_window_chat_wording(agent_result, self._hmwa_prepend_reasoning(agent_result, response, source, _intentional_silence))
+            response = _final_card.turn_card_reply_wording(self, agent_result, response, source, _intentional_silence)
             _footer_line, response = await self._hmwa_footered_reply(
                 agent_result, source, session_entry.session_id, response, _turn_seconds, _intentional_silence)
             await self._hmwa_post_turn_hooks(hook_ctx, agent_result, response)
@@ -245,6 +202,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
 
         except Exception as e:
+            _final_card.turn_card_exception_handoff(event, source, _final_card_handoff, e)
             return await public_error_reply(self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared))
         finally:
             # Restore session context variables to their pre-handler state
@@ -871,11 +829,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     def _run_agent_build_turn_context(
         self, disp: GatewayRunner._RunAgentDisplay, AIAgent: Any, *, message: str, source: SessionSource,
-        session_key: Optional[str], run_generation: Optional[int], **turn_params,
+        session_key: Optional[str], run_generation: Optional[int],
+        _final_card_progress_allowed: Optional[bool] = None, **turn_params,
     ) -> tuple[TurnContext, TurnRunner, Any]:
         """Build the ``TurnContext`` and its ``TurnRunner``; ``turn_params`` (history, context_prompt,
         session_id, persist_user_*, …) are stored verbatim. Returns ``(turn_ctx, turn_runner,
-        cleanup_adapter)``."""
+        cleanup_adapter)``. ``_final_card_progress_allowed``: final-only recorder permission."""
         from gateway.run_turn_runner import TurnRunner
         # Discord voice "verbal ack" on the FIRST tool call (discord.voice_fx.enabled): resolve the
         # guild whose voice connection is bound to this text channel (mirrors DiscordAdapter.play_tts).
@@ -900,11 +859,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             _run_still_current=self._run_still_current_fn(session_key, run_generation),
             progress_queue=queue.Queue() if disp.needs_progress_queue else None,
             _voice_ack_guild=_voice_ack_guild, _voice_ack_loop=asyncio.get_running_loop(),
+            final_only_card=_final_card.final_only_card_active(source),
             **{name: getattr(disp, name) for name in self._DISPLAY_TO_TURN_CTX}, **turn_params,
         )
         turn_runner = TurnRunner(self, turn_ctx)
         turn_ctx.mute_notification_reply = diagnostic_turn_muted(
             turn_ctx.persist_user_display_metadata, source.platform, turn_ctx.user_config)
+        turn_ctx.final_card_recorder = _final_card.turn_card_recorder(_final_card_progress_allowed, turn_ctx)
         # Agent tool-lifecycle callbacks live on the runner (bound methods, same signatures).
         turn_ctx.progress_callback = turn_runner.progress_callback
         turn_ctx.voice_ack_callback = turn_runner.voice_ack_callback
@@ -1025,16 +986,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             with suppress(Exception):
                 for handler in tool_logger.handlers:
                     handler.flush()
-
-    @staticmethod
-    async def _await_stream_task(stream_task) -> None:
-        """Give the stream consumer task 5s to flush, then cancel it."""
-        try:
-            await asyncio.wait_for(stream_task, timeout=5.0)
-        except (TimeoutError, asyncio.CancelledError):
-            stream_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await stream_task
 
     async def _run_agent_track_agent(self, turn_ctx: TurnContext) -> None:
         """Track this agent as running for the session (interrupt support) once it is created — only
@@ -1249,6 +1200,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _run_agent_inactivity_warning(self, worker, source, _status_thread_metadata) -> None:
         """Staged one-shot warning before the inactivity timeout escalates."""
+        # A final-only (single-card) turn stays silent until its one card: this interim warning
+        # would be its second message. The timeout kill itself is unchanged (interrupt row 5).
+        from gateway.run_turn_final_card import final_only_card_active
+        if final_only_card_active(source):
+            return
         from gateway.run import _interim_metadata
         _warn_adapter = self._delivery_adapter_for(source) if automatic_notices_allowed(source) else None
         if not _warn_adapter:
@@ -1305,6 +1261,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             "tools": tools_holder[0] or [],
             "history_offset": 0,
             "failed": True,
+            # The inactivity-timeout marker the final-card interrupt classifier reads.
+            "failure_reason": "timeout",
         })
 
     async def _run_agent_await_turn_worker(
@@ -1441,15 +1399,18 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
     async def _run_agent_deliver_first_response(
         self, turn_ctx: TurnContext, adapter: Any, response: Any, result: Any, stream_task: Any,
+        final_card_stamps: Optional[tuple] = None,
     ) -> None:
-        """Deliver the first response before a queued follow-up runs, unless streaming already did."""
+        """Deliver the first response before a queued follow-up runs, unless streaming already did.
+        ``final_card_stamps`` ride the queued lane's final send so a final-only turn rewrites its
+        card in place (or closes it when no first text is sent)."""
         if turn_ctx.mute_notification_reply:
             return
         session_key = turn_ctx.session_key
         _sc = turn_ctx.stream_consumer_holder[0]
         if _sc and stream_task:
             try:
-                await self._await_stream_task(stream_task)
+                await _await_stream_task(stream_task)
             except Exception as e:
                 logger.debug("Stream consumer wait before queued message failed: %s", e)
         # Delivery uses the finalized task result (empty/failure normalization), not raw ``result``.
@@ -1498,6 +1459,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+                    final_card_stamps=final_card_stamps,
                 )
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
@@ -1508,6 +1470,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     # The queued lane already uploaded this response's MEDIA: attachments; without
                     # this the completion path's already_sent rescan uploads every file twice.
                     result["media_already_delivered"] = _deliver_media
+        await _final_card.settle_handed_card_stamps(turn_ctx, final_card_stamps, first_response)
         # Release deferred bg-review notifications: pop (no double-fire in base.py's finally) and call.
         _bg_cb = self._pop_post_delivery_callback(adapter, session_key, turn_ctx.run_generation)
         if callable(_bg_cb):
@@ -1525,6 +1488,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         source, session_id, session_key, run_generation = (turn_ctx.source, turn_ctx.session_id, turn_ctx.session_key, turn_ctx.run_generation)
         _interrupt_depth, history, _status_thread_metadata = (turn_ctx._interrupt_depth, turn_ctx.history, turn_ctx._status_thread_metadata)
         logger.debug("Processing pending message: '%s...'", (pending or "")[:40])
+
+        _card_stamps = await _final_card.queued_turn_card_stamps(turn_ctx, response, result)
 
         # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
         _active = getattr(adapter, "_active_sessions", None) if adapter else None
@@ -1546,7 +1511,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # the post-delivery callback: the follow-up returns early, so the normal-path
             # registration after it would never run and the bubbles stayed up.
             register_bubble_cleanup(response, turn_ctx)
-            await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
+            await self._run_agent_deliver_first_response(
+                turn_ctx, adapter, response, result, stream_task, _card_stamps)
         if finish_without_recursion(self, session_id, session_key, source, pending_event, pending):
             return result
 
@@ -1670,23 +1636,29 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,
         _notify_task: asyncio.Task, tracking_task: asyncio.Task, stream_task: Any, abandoned_context: Context | None = None,
+        close_live_card: bool = False, interrupt_reason: Optional[str] = None,
+        card_handoff: Optional[dict[str, Any]] = None,
     ) -> None:
         """``finally`` half of a turn: cancel background tasks, flush stream, release the session slot. An ``abandoned``
-        turn (GC closing it, maybe off-loop) never awaits: suspending would turn the close into a failed turn."""
+        turn (GC closing it, maybe off-loop) never awaits: suspending would turn the close into a failed turn.
+        ``interrupt_reason``/``card_handoff`` are the abnormal exit's live-card terminal (see
+        run_turn_final_card.turn_card_cleanup)."""
         stream_consumer_holder, session_key = turn_ctx.stream_consumer_holder, turn_ctx.session_key
         tasks = (progress_task, log_task, interrupt_monitor, _notify_task)
         if abandoned_context is not None:  # Keep the slot until the loop interrupts and evicts the running agent.
+            _final_card.turn_card_abandon(turn_ctx, interrupt_reason, card_handoff)  # no awaits
             abandoned_context.run(_cancel_abandoned_tasks, tracking_task, (*tasks, stream_task, tracking_task), turn_ctx, self)
             return
         for task in filter(None, tasks):
             task.cancel()
+        await _final_card.turn_card_cleanup(turn_ctx, close_live_card=close_live_card, interrupt_reason=interrupt_reason, card_handoff=card_handoff)
         if stream_task:  # No stream consumer was created: nothing to flush, cancel instead of waiting out 5s.
             if not (stream_consumer_holder and stream_consumer_holder[0] is not None):
                 stream_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await stream_task
             else:
-                await self._await_stream_task(stream_task)
+                await _await_stream_task(stream_task)
 
         # Abort + bounded wait for streaming TTS: covers paths where normal finalisation was skipped.
         if (_stts_finally := turn_ctx.streaming_tts_consumer_holder[0]) is not None and not _stts_finally.done:  # #60671
@@ -1912,6 +1884,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        _final_card_handoff: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -1933,6 +1906,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await read_display_settings(self, source)
+        # Final-only card (opt-in): read the recorder permission BEFORE the quieting zeroes it.
+        _final_card_progress_allowed = _final_card.final_only_card_recorder_allowed(disp, source)
+        disp = _final_card.quiet_display_for_final_only(disp, source)
         if scheduled_heartbeat:
             # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
             # liveness notices would create a user-visible ping before its final result is known.
@@ -1944,7 +1920,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
         turn_ctx, turn_runner, _cleanup_adapter = self._run_agent_build_turn_context(
             disp, AIAgent, message=message, source=source, session_key=session_key,
-            run_generation=run_generation, context_prompt=context_prompt, history=history,
+            run_generation=run_generation, _final_card_progress_allowed=_final_card_progress_allowed,
+            context_prompt=context_prompt, history=history,
             session_id=session_id, _interrupt_depth=_interrupt_depth,
             event_message_id=event_message_id, inbound_message_id=inbound_message_id,
             channel_prompt=channel_prompt,
@@ -1959,6 +1936,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
+        _final_card.turn_card_open(self, turn_ctx)  # a recorder-permitted turn gets ONE live card
         self._voice_consult_mark_turn(turn_ctx, message_type)  # ty: ignore[missing-attribute]
         # Muted wakes, heartbeats and voice hand-offs must not speak over the active output.
         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):
@@ -1977,7 +1955,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source)
+                     or turn_ctx.final_only_card)
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
@@ -2002,13 +1981,16 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     turn_ctx, adapter, pending, pending_event, response, result, stream_task,
                 )
         finally:
+            # An exception exit never stamps its card: the cleanup writes its 已中断 terminal.
             await self._run_agent_cleanup_turn_tasks(
                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,
                 abandoned_context=turn_context if closing_turn(sys.exc_info()[1], turn_owner) else None,
+                **_final_card.turn_card_exc_state(_final_card_handoff),
             )
 
         await self._run_agent_mark_streamed_delivery(response, turn_ctx)
         register_bubble_cleanup(response, turn_ctx)
+        await _final_card.stamp_turn_result(response, turn_ctx)  # join in-flight card work, stamp
         await self._hmwa_persist_unrun_turn(turn_ctx, response)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return response

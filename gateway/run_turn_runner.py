@@ -479,7 +479,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         _reasoning_leads = bool(_resolve_reasoning(ctx.source)) if callable(_resolve_reasoning) else False
         from gateway.session_context import turn_replies_on_github  # a PR comment cannot be edited: no previews
         want_stream_deltas = (not held and not ctx.scheduled_heartbeat and not _reasoning_leads
-                              and not turn_replies_on_github() and scfg.enabled_for(plat_streaming))
+                              and not turn_replies_on_github() and scfg.enabled_for(plat_streaming)
+                              and not getattr(ctx, "final_only_card", False))  # the ONE live card is the interim surface
         # A finite (`-z`, `chat -q`) viewer prints only the terminal reply, like the classic quiet
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.

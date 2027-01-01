@@ -218,40 +218,6 @@ def build_auto_tts_output_path(platform) -> str:
     return audio_path
 
 
-def utf16_len(s: str) -> int:
-    """UTF-16 code units in *s* — Telegram's 4 096 limit counts those, so astral chars
-    (emoji, CJK Ext B) cost **two** units although Python's ``len()`` counts one.
-
-    Ported from nearai/ironclaw#2304 which discovered the same discrepancy in Rust's ``chars().count()``.
-    """
-    return len(s.encode("utf-16-le")) // 2
-
-
-def _custom_unit_to_cp(s: str, budget: int, len_fn) -> int:
-    """Largest codepoint offset *n* with ``len_fn(s[:n]) <= budget`` (binary search)."""
-    if len_fn(s) <= budget:
-        return len(s)
-    lo, hi = 0, len(s)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if len_fn(s[:mid]) <= budget:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
-
-
-def fit_prefix(text: str, budget: int, measure, suffix: str = "...") -> str:
-    """``text``, or its longest prefix within ``budget`` ``measure`` units plus ``suffix`` (outside it)."""
-    n = _custom_unit_to_cp(text, budget, measure)
-    return text if n == len(text) else text[:n] + suffix
-
-
-def _prefix_within_utf16_limit(s: str, limit: int) -> str:
-    """Longest prefix of *s* with UTF-16 length ≤ *limit*; never splits a surrogate pair."""
-    return s[:_custom_unit_to_cp(s, limit, utf16_len)]
-
-
 def is_network_accessible(host: str) -> bool:
     """True if *host* would expose the server beyond loopback (incl. IPv4-mapped
     ::ffff:127.0.0.1); hostnames are resolved and DNS failure fails closed (True)."""
@@ -440,6 +406,8 @@ from gateway.platforms.base_exec_approval import (  # approval_kind(_scope) / is
     card_shows_whole_command, code_fence, render_exec_approval, ExecApprovalPrompt)
 from gateway.platforms.base_streaming_tts import (
     AudioFormat, StreamingTTSHandle, streaming_tts_should_skip_whole_file, streaming_tts_turn_key)
+from gateway.platforms.base_text_units import (
+    _custom_unit_to_cp, _prefix_within_utf16_limit, fit_prefix, utf16_len)
 from agent.secret_scope import is_multiplex_active
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, TextReply, abandon_processing, closing_turn, fit_name_component, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
@@ -4197,6 +4165,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, GroupAccessGrants, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
+        from gateway.run_turn_final_card import clear_final_card_stamps, close_event_live_card, interrupt_event_live_card
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
@@ -4237,6 +4206,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, GroupAccessGrants, ABC):
             voice_only = event.voice_reply_consumed and not event.voice_text_mirror  # attachments only
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
+                # No reply will ever rewrite the turn's live card (silent/stale/interrupted exit):
+                # close it so it cannot claim 正在处理 forever (Feishu final-only turns).
+                await close_event_live_card(self, event)
             else:
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
@@ -4268,6 +4240,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, GroupAccessGrants, ABC):
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery)
+                elif _tts_caption_delivered:
+                    # The spoken caption IS this turn's final: the card lane's final never lands,
+                    # so the turn's live card (if any) must not stay mid-turn.
+                    await close_event_live_card(self, event)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
                     anything_sent=delivery_attempted or _tts_caption_delivered or voice_only,
@@ -4294,6 +4270,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, GroupAccessGrants, ABC):
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
+            # A cancelled turn must not leave its live card claiming 正在处理 (the production
+            # 12-30 12:07 shape): write the 已中断 terminal before the cancellation re-raises.
+            await interrupt_event_live_card(self, event, asyncio.CancelledError())
             expected = asyncio.current_task() in self._expected_cancelled_tasks
             outcome = ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE
             await self._run_processing_hook("on_processing_complete", event, outcome)
@@ -4305,12 +4284,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, GroupAccessGrants, ABC):
                 raise GeneratorExit from e
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
-            await self._notify_turn_error(event, e)
+            # The live card's 已中断 terminal first (when this turn left one); only when that
+            # lane did NOT deliver does the separate error notice fire — never two messages.
+            await interrupt_event_live_card(self, event, e)
+            if not getattr(event, "_hermes_final_card_final_done", False):
+                await self._notify_turn_error(event, e)
             from hermes_cli.config_backend import ConfigBackendUnavailable as _outage  # this turn only
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
             cleanup.close()
+            # The one-shot final-card stamps die with this delivery too: a reused event object
+            # must not swallow its next reply with a stale ``_hermes_final_card_final_done``
+            # (the plugin's send short-circuits on it) or aim a later final at a retired card.
+            clear_final_card_stamps(event)
             async def finish(owned=True):  # not owned: event-only cleanup, a newer guard keeps the session
                 await self._release_turn_marker(event)
                 event._turn_marker_handoff = False  # a later run of this object clears its own marker

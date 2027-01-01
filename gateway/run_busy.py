@@ -890,6 +890,9 @@ class GatewayBusySessionMixin:
         """Send a busy-path reply anchored to the event (thread metadata included). Never to a bot:
         an ack, redirect or drain notice is a new inbound message for its turn loop (#137027).
         On a serial reader it is sent in the background, unless the caller is a task of its own already."""
+        from gateway.run_turn_final_card import final_only_card_active
+        if final_only_card_active(event.source):  # single-card source gets no busy/steer receipt
+            return
         from gateway.bot_peer_notices import automatic_notices_allowed
         if not automatic_notices_allowed(event.source):
             logger.debug("Busy-path notice suppressed for bot-authored message in %s", event.source.chat_id)
@@ -1301,6 +1304,9 @@ class GatewayBusySessionMixin:
         if os.environ.get("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true").lower() != "true":
             logger.debug("Busy ack suppressed for session %s", session_key)
             return  # input still processed, just no ack sent
+        from gateway.run_turn_final_card import final_only_card_active
+        if final_only_card_active(event.source):  # suppressed ack must not stamp busy_ack_ts
+            return
 
         # Debounce (30s) before the config-heavy display lookup.
         now = time.time()
