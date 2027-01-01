@@ -2713,7 +2713,7 @@ def _format_gateway_process_notification(evt: dict) -> str | None:
         return f"[IMPORTANT: {evt.get('message', '')}]"
 
     from agent.completion_notices.rendering import WAKE_NOTICE_KINDS, format_process_notification
-    if evt_type in ("async_delegation", "heartbeat", "watch_match", *WAKE_NOTICE_KINDS):
+    if evt_type in ("completion", "async_delegation", "heartbeat", "watch_match", *WAKE_NOTICE_KINDS):
         return format_process_notification(evt)
 
     return None
@@ -2734,8 +2734,8 @@ def _drain_gateway_watch_events(completion_queue) -> list[dict]:
             if not event_visible(evt) or evt_type == "async_delegation" or held_for_finite_turn(str(evt.get("session_id") or "")):
                 completion_queue.put(evt)  # its own scope / watcher / one-shot turn delivers it; other completions: the watcher task
             elif evt_type in {"watch_match", "watch_disabled", "watch_overflow_tripped", "watch_overflow_released",
-                              "heartbeat", *WAKE_NOTICE_KINDS}:
-                watch_events.append(evt)
+                              "heartbeat", "completion", *WAKE_NOTICE_KINDS}:
+                watch_events.append(evt)  # completion delivery shares the per-process watcher admission/dedupe path
     finally:
         release(ready)
     return watch_events

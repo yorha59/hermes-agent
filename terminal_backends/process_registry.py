@@ -1171,7 +1171,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         notification = {
             "type": "completion",
             "session_id": session.id,
-            "session_key": session.session_key,
+            "session_key": session.session_key, "parent_session_id": session.parent_session_id,
             "task_id": session.task_id,
             "owner_task_id": session.owner_task_id, "owner_home": getattr(session, "owner_home", ""),
             **producer_fields(session.sandbox_key),

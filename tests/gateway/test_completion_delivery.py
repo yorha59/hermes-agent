@@ -1580,7 +1580,7 @@ def test_idle_watch_drain_respects_notify_mode(monkeypatch, isolated_registry, e
                pattern="READY", output="READY", message="Watch patterns disabled")
     isolated_registry.completion_queue.put(evt)
     _stop_after_sleeps(monkeypatch, runner, count=2)
-    asyncio.run(runner._async_delegation_watcher(interval=0))
+    asyncio.run(runner._process_notification_watcher(interval=0))
     assert adapter.handle_message.await_count == (0 if mode == "off" else 1)
     assert isolated_registry.completion_queue.empty()
 
@@ -1600,6 +1600,6 @@ def test_watch_drain_retries_transport_failure(monkeypatch, isolated_registry):
         clock.now += 60
         await bounded_sleep(delay)
     monkeypatch.setattr(asyncio, "sleep", minute_later)
-    asyncio.run(runner._async_delegation_watcher(interval=0))
+    asyncio.run(runner._process_notification_watcher(interval=0))
     assert adapter.handle_message.await_count == 2
     assert isolated_registry.completion_queue.empty()
