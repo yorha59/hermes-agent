@@ -1,8 +1,0 @@
-name: mem0
-version: 1.0.0
-description: "Mem0 — server-side LLM fact extraction with semantic search, reranking, and automatic deduplication."
-pip_dependencies:
-  - mem0ai
-  # Gemini embeddings (embedder.provider: gemini) load `from google import genai` inside mem0ai
-  # (mem0/embeddings/gemini.py); mem0ai only lists that SDK under its `llms` extra, so declare it directly.
-  - google-genai
