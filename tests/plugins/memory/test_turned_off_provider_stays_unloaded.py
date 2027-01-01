@@ -55,7 +55,10 @@ def install(tmp_path, monkeypatch):
     """``install(kind)`` installs ``notes`` as one of ``ALL_KINDS``."""
     home = tmp_path / "home"
     home.mkdir()
+    no_bundled = tmp_path / "no-bundled"
+    no_bundled.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr("plugins.memory._MEMORY_PLUGINS_DIR", no_bundled)
     before = set(sys.modules)
 
     def _install(kind: str) -> _Install:

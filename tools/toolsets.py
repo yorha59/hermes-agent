@@ -116,7 +116,7 @@ TOOLSETS = {
         "or keyboard focus. Works with any tool-capable model.",
         ["computer_use"],
     ),
-    "terminal": _ts("Terminal/command execution and process management tools", ["terminal", "process_manage"]),
+    "terminal": _ts("Terminal/command execution and process management tools", ["terminal", "process_manage", "spawn_disclaim"]),
     "skills": _ts(
         "Access, create, edit, and manage skill documents with specialized "
         "instructions and knowledge",

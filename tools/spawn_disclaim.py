@@ -94,8 +94,8 @@ def handle_spawn_disclaim(args: dict) -> str:
 SPAWN_DISCLAIM_SCHEMA = {
     "name": "spawn_disclaim",
     "description": (
-        "Run a command with the macOS TCC responsibility chain broken "
-        "(responsibility_spawnattrs_setdisclaim), so the child process uses its OWN "
+        "Run a command with the macOS TCC responsibility chain broken. "
+        "Uses responsibility_spawnattrs_setdisclaim so the child process runs under its OWN "
         "TCC permissions instead of inheriting the agent's. Use this for commands that "
         "must read TCC-protected directories such as ~/Downloads, ~/Desktop or "
         "~/Documents when the target executable itself holds the needed grant (e.g. a "

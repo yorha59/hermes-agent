@@ -13,6 +13,7 @@ import tools.toolsets as toolsets_mod
 def test_spawn_disclaim_registered_in_core_toolsets_and_discovery_table():
     assert "tools.spawn_disclaim" in tool_registry_mod._TOOL_MODULES
     assert "spawn_disclaim" in toolsets_mod._HERMES_CORE_TOOLS
+    assert "spawn_disclaim" in toolsets_mod.TOOLSETS["terminal"]["tools"]
     assert "spawn_disclaim" in tool_registry_mod.registry.get_tool_names_for_toolset("terminal")
 
 
